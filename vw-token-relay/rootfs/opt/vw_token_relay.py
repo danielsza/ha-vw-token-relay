@@ -10318,6 +10318,18 @@ fi
         tokens_fresh = self._tokens_are_fresh()
         pipeline_active = self._token_pipeline_active()
 
+        # v1.58.0: Consumer-starvation signal — how long every token we hold
+        # has been expired.  This is independent of SSL/traffic activity, so
+        # pipeline_active (auth-header echoes) cannot paint over it.
+        with self._lock:
+            _ph_exp = [t["expiry"] for t in self.tokens.values()]
+            if self.global_expiry:
+                _ph_exp.append(self.global_expiry)
+            _ph_newest = max(_ph_exp) if _ph_exp else None
+        starved_min = None
+        if _ph_newest is not None and now > _ph_newest:
+            starved_min = round((now - _ph_newest).total_seconds() / 60, 1)
+
         api_age_min = None
         if self._last_successful_api_call:
             api_age_min = round(
@@ -10329,7 +10341,12 @@ fi
         # not all tokens pass the 10-min freshness gate (staggered refresh).
         # Treat pipeline_active + frida attached as "healthy" to avoid
         # spurious HA recovery automations.
-        if (tokens_fresh or pipeline_active) and frida_ok and self._consecutive_api_failures == 0:
+        if starved_min is not None and starved_min > 15:
+            # v1.58.0: Every captured token expired beyond the staggered-
+            # refresh grace — CarConnectivity cannot authenticate no matter
+            # how active SSL looks.  Do NOT let pipeline_active mark healthy.
+            status = "critical"
+        elif (tokens_fresh or pipeline_active) and frida_ok and self._consecutive_api_failures == 0:
             status = "healthy"
         elif (
             token_age_min is not None
@@ -10355,6 +10372,7 @@ fi
             "frida": frida_status,
             "tokens_fresh": tokens_fresh,
             "pipeline_active": pipeline_active,
+            "starved_min": starved_min,
             "token_age_min": token_age_min,
             "last_token_at": (
                 self._last_token_time.isoformat()
@@ -10677,6 +10695,86 @@ fi
                         "direct_refresh=%s, ssl_active=%s)",
                         silent_detach_age, detach_threshold,
                         has_direct_refresh, ssl_active)
+
+            # ── Consumer-starvation guard (v1.58.0) ──────────────────
+            # The silent-detach check above keys on _last_token_time,
+            # which is bumped by ANY auth_header bearer token the app
+            # emits over SSL.  So ongoing app traffic ("pipeline active")
+            # can mask a stalled OIDC pipeline: CarConnectivity consumes
+            # vw/token_relay and starves the moment EVERY token we hold is
+            # expired — no matter how much SSL traffic is flowing.  That is
+            # the exact failure that silently skipped a morning climate
+            # pre-heat: entities went unavailable while the watchdog still
+            # judged the pipeline "healthy" from auth-header echoes.
+            #
+            # This guard fires on the true-starvation signal — the newest
+            # token we hold is expired by more than STARVE_GRACE_MIN — and
+            # forces recovery REGARDLESS of SSL/traffic activity.  It keys
+            # on token *expiry*, not publish time, so a still-valid retained
+            # token never false-triggers it, and the ~7-min normal post-
+            # expiry staggered-refresh gap stays well under the grace.
+            STARVE_GRACE_MIN = 15  # > the ~7-min normal post-expiry gap
+            with self._lock:
+                _starve_exp = [t["expiry"] for t in self.tokens.values()]
+                if self.global_expiry:
+                    _starve_exp.append(self.global_expiry)
+                _newest_expiry = max(_starve_exp) if _starve_exp else None
+            if _newest_expiry is not None:
+                starved_min = (datetime.now() - _newest_expiry).total_seconds() / 60
+                starve_cooldown_ok = (
+                    self._last_recovery_time is None
+                    or (datetime.now() - self._last_recovery_time).total_seconds() > 360
+                )
+                if (starved_min > STARVE_GRACE_MIN
+                        and starve_cooldown_ok
+                        and not self._keepalive_recovering
+                        and not self._maintenance.is_set()):
+                    ssl_active_now = self._frida_hooks_have_ssl_activity()
+                    log.error(
+                        "KEEPALIVE: CONSUMER STARVATION — every captured "
+                        "token expired %.0f min ago (grace=%d, ssl_active=%s). "
+                        "App may be emitting auth headers while OIDC refresh "
+                        "is stalled, so the pipeline looks active but no VALID "
+                        "token is reaching CarConnectivity.  Forcing recovery "
+                        "regardless of SSL activity...",
+                        starved_min, STARVE_GRACE_MIN, ssl_active_now)
+                    # Surface it so the HA staleness alert fires too.
+                    try:
+                        self.mqttc.publish(
+                            f"{MQTT_TOPIC_PREFIX}/pipeline_health",
+                            json.dumps({
+                                "status": "critical",
+                                "reason": "consumer_starvation",
+                                "starved_min": round(starved_min, 1),
+                                "ssl_active": ssl_active_now,
+                                "timestamp": datetime.now().isoformat(),
+                            }),
+                            retain=True,
+                        )
+                    except Exception as e:
+                        log.debug("Starvation health publish failed: %s", e)
+                    self._last_recovery_time = datetime.now()
+                    try:
+                        self._keepalive_recovering = True
+                        self.session = None
+                        self.script = None
+                        self._prev_frida_diag = None  # reset diag on recovery
+                        self._wake_app_full_restart()
+                        if self.session is not None and self.script is not None:
+                            log.info("KEEPALIVE: Recovered from consumer "
+                                     "starvation — fresh tokens should flow")
+                            self.mqttc.publish(
+                                f"{MQTT_TOPIC_PREFIX}/status",
+                                "connected", retain=True)
+                        else:
+                            log.error("KEEPALIVE: Starvation recovery failed — "
+                                      "will retry after cooldown")
+                    except Exception as e:
+                        log.error("KEEPALIVE: Starvation recovery error: %s", e)
+                    finally:
+                        self._keepalive_recovering = False
+                    self._publish_pipeline_health()
+                    continue
 
             with self._lock:
                 needs_refresh = False
