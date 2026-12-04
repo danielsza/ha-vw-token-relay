@@ -525,6 +525,9 @@ class VWTokenRelay:
         self._entry_stuck_count = 0       # consecutive EntryActivity stuck events
         self._last_clear_data_time = None # last manual clear_data time
         self._login_flow_active = None   # timestamp when AzsCallbackActivity seen
+        # v1.59.0: distinguish "app logged out (recoverable)" from real PI loss
+        self._last_login_screen_seen = None   # last time app was seen logged out / in a login flow
+        self._consecutive_login_failures = 0  # auto-login attempts in a row that didn't yield fresh tokens
 
         # Silent-detach recovery tracking
         self._last_recovery_time = None   # prevents recovery storm on slow phone
@@ -5266,23 +5269,33 @@ img{{max-width:100%;height:auto}}</style></head>
                         # the root cause is always PI failures, not
                         # OAuth corruption).
                         if self._entry_stuck_count >= 2:
-                            log.warning(
-                                "NAV: %s stuck %d times — "
-                                "updating PIF and doing full "
-                                "app restart (no data wipe)",
-                                act_name,
-                                self._entry_stuck_count)
+                            stuck_n = self._entry_stuck_count
                             self._entry_stuck_count = 0
-                            # Update PIF fingerprint first
-                            try:
-                                self._update_pif()
-                            except Exception as e:
+                            # v1.59.0: A stuck Entry screen is usually just a
+                            # logged-out app, NOT PI loss.  Only update PIF when
+                            # auto-login has failed repeatedly (the real PI-loss
+                            # signal) — otherwise just restart, which re-triggers
+                            # auto-login.  Never clear app data (wipes pairings).
+                            if self._consecutive_login_failures >= 3:
                                 log.warning(
-                                    "NAV: PIF update failed: %s",
-                                    e)
-                            time.sleep(5)
-                            # Full restart (force-stop + relaunch
-                            # + Frida reattach) — preserves app data
+                                    "NAV: %s stuck %d times AND %d login "
+                                    "failures — updating PIF (possible PI "
+                                    "loss) + full restart", act_name, stuck_n,
+                                    self._consecutive_login_failures)
+                                try:
+                                    self._update_pif()
+                                except Exception as e:
+                                    log.warning(
+                                        "NAV: PIF update failed: %s", e)
+                                time.sleep(5)
+                            else:
+                                log.warning(
+                                    "NAV: %s stuck %d times — full restart "
+                                    "(login problem, not PI; login_failures=%d, "
+                                    "skipping PIF update)", act_name, stuck_n,
+                                    self._consecutive_login_failures)
+                            # Full restart (force-stop + relaunch + Frida
+                            # reattach) — preserves app data
                             threading.Thread(
                                 target=self._wake_app_full_restart,
                                 daemon=True).start()
@@ -5305,18 +5318,19 @@ img{{max-width:100%;height:auto}}</style></head>
                 # Set a flag so the keepalive loop doesn't force-restart
                 # the app while the user is logging in.
                 if "AzsCall" in fg:
+                    self._last_login_screen_seen = datetime.now()  # v1.59.0: app is logged out / in login flow
                     if self._login_flow_active is None:
                         self._login_flow_active = datetime.now()
                         log.info("NAV: On AzsCallbackActivity (login flow) — "
                                  "waiting for login to complete (auto-login "
-                                 "triggers after 5 min if stuck)...")
+                                 "triggers after ~2.5 min if stuck)...")
                     else:
                         login_stuck_min = (
                             datetime.now() - self._login_flow_active
                         ).total_seconds() / 60
                         log.info("NAV: Still on AzsCallbackActivity — login "
                                  "flow stuck for %.1f min (auto-login "
-                                 "triggers after 5 min)", login_stuck_min)
+                                 "triggers after ~2.5 min)", login_stuck_min)
                     time.sleep(15)
                     return True
 
@@ -7596,6 +7610,7 @@ img{{max-width:100%;height:auto}}</style></head>
 
         try:
             log.info("AUTO_LOGIN: ====== Starting automated login flow ======")
+            self._last_login_screen_seen = datetime.now()  # v1.59.0: app needs login (logged out)
 
             # Step 1: Force-stop app (preserve app data — never pm clear)
             log.info("AUTO_LOGIN: Step 1 — Force-stopping app (no data wipe)...")
@@ -9516,6 +9531,12 @@ fi
                                              payload.get("url"))
             self._publish_tokens()
             self._expect_gc_crash = True  # tokens captured; suppress reattach on ART GC crash
+            # v1.59.0: a fresh OIDC grant means login/refresh is working — clear
+            # the login-failure counter so a benign re-login doesn't escalate to PIF.
+            if self._consecutive_login_failures:
+                log.info("LOGIN: fresh OIDC grant captured — clearing login-failure "
+                         "counter (was %d)", self._consecutive_login_failures)
+                self._consecutive_login_failures = 0
 
         elif msg_type == "auth_header":
             self._store_token_from_header(payload["token"], payload["url"])
@@ -10232,6 +10253,7 @@ fi
             return False
 
         log.info("Running auto re-login...")
+        self._last_login_screen_seen = datetime.now()  # v1.59.0: app needs login (logged out)
         try:
             result = subprocess.run(
                 [sys.executable, "vw_auto_login.py",
@@ -10247,9 +10269,13 @@ fi
                 return True
             else:
                 log.error("Auto re-login failed: %s", result.stderr[-200:] if result.stderr else "(empty)")
+                self._consecutive_login_failures += 1  # v1.59.0: repeated failures => possible PI loss
+                log.warning("AUTO-LOGIN: re-login failed — consecutive login failures=%d",
+                            self._consecutive_login_failures)
                 return False
         except Exception as e:
             log.error("Auto re-login error: %s", e)
+            self._consecutive_login_failures += 1  # v1.59.0: repeated failures => possible PI loss
             return False
 
     def _tokens_are_fresh(self):
@@ -10879,7 +10905,7 @@ fi
                 if self._login_flow_active:
                     login_age = (datetime.now() - self._login_flow_active
                                  ).total_seconds()
-                    if login_age < 300:  # 5 minutes
+                    if login_age < 150:  # v1.59.0: 2.5 min (was 5) — recover a stuck login faster
                         log.info("Login flow active (%.0fs ago) — "
                                  "suppressing force-restart to let "
                                  "login complete", login_age)
@@ -10907,6 +10933,15 @@ fi
                             no_token_count = 0
                             self._recovery_attempts_since_success = 0
                             self._consecutive_api_failures = 0
+                            self._consecutive_login_failures = 0  # v1.59.0: login succeeded
+                        else:
+                            # v1.59.0: login attempt did not produce fresh tokens.
+                            # Repeated failures here are the signal that PI may be
+                            # lost (OIDC token exchange needs a valid PI token).
+                            self._consecutive_login_failures += 1
+                            log.warning("AUTO-LOGIN: no fresh tokens after re-login "
+                                        "— consecutive login failures=%d",
+                                        self._consecutive_login_failures)
                         continue
 
                 # ── Step 2: force-restart the app + reattach Frida (~35s) ──
@@ -11067,11 +11102,31 @@ fi
                     self._pif_reboot_cooldown is None
                     or (datetime.now() - self._pif_reboot_cooldown).total_seconds() > 1800  # 30min cooldown
                 )
+                # v1.59.0: A stale token because the app is LOGGED OUT is a login
+                # problem, not Play Integrity.  SPIC can read STRONG while tokens
+                # are stale purely because the app needs to log back in.  Only treat
+                # it as PI loss (and fire _update_pif — which doesn't apply to the
+                # own-fingerprint setup and alarms the user) once auto-login has
+                # failed repeatedly; that IS a PI-loss signal, since the OIDC token
+                # exchange needs a valid PI token.
+                login_recovering = (
+                    self._last_login_screen_seen is not None
+                    and (datetime.now() - self._last_login_screen_seen).total_seconds() < 900  # logged out in last 15 min
+                    and self._consecutive_login_failures < 3
+                )
                 if token_age_min <= 45:
-                    # Token is fresh — reset fix counter
+                    # Token is fresh — reset fix counters
                     if self._pif_fix_attempts > 0:
                         log.info("PIF HEALTH: Token refreshed after %d fix attempt(s)", self._pif_fix_attempts)
                     self._pif_fix_attempts = 0
+                    self._consecutive_login_failures = 0
+                elif token_age_min > 45 and login_recovering:
+                    # App is logged out and auto-login still has a real chance —
+                    # not a PI failure.  Suppress the PIF escalation + user alarm.
+                    pif_status = "login_recovering"
+                    log.info("PIF HEALTH: token stale %.0f min but app is logging back "
+                             "in (login_failures=%d) — logout, not PI loss; skipping "
+                             "PIF update", token_age_min, self._consecutive_login_failures)
                 elif token_age_min > 45 and cooldown_ok:
                     self._pif_fix_attempts += 1
                     if self._pif_fix_attempts <= 1:
