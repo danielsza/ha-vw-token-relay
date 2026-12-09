@@ -4858,19 +4858,80 @@ img{{max-width:100%;height:auto}}</style></head>
                                retain=True)
             log.info("UI_RST: Maintenance mode OFF (keepalive restored)")
 
+    # ── ADB key persistence on phone ───────────────────────────────
+    def _persist_adb_key_on_phone(self):
+        """Push ADB public key to phone's adb_keys file so auth survives
+        reboots and adbd restarts.  Called after every successful reconnect."""
+        try:
+            pubkey = "/data/.android/adbkey.pub"
+            if not os.path.exists(pubkey):
+                log.warning("ADB_KEY_PERSIST: no public key at %s", pubkey)
+                return
+            r1 = subprocess.run(
+                ["adb", "push", pubkey, "/data/local/tmp/adbkey.pub"],
+                capture_output=True, timeout=10)
+            if r1.returncode != 0:
+                log.warning("ADB_KEY_PERSIST: push failed: %s",
+                            r1.stderr.decode(errors="replace")[:200])
+                return
+            r2 = subprocess.run(
+                ["adb", "shell", "su", "-c",
+                 "cat /data/local/tmp/adbkey.pub >> /data/misc/adb/adb_keys && "
+                 "sort -u -o /data/misc/adb/adb_keys /data/misc/adb/adb_keys && "
+                 "chmod 640 /data/misc/adb/adb_keys && "
+                 "chown system:shell /data/misc/adb/adb_keys"],
+                capture_output=True, text=True, timeout=15)
+            if r2.returncode == 0:
+                log.info("ADB_KEY_PERSIST: key persisted on phone "
+                         "(survives reboots)")
+            else:
+                log.warning("ADB_KEY_PERSIST: shell cmd failed (rc=%d): %s",
+                            r2.returncode, r2.stderr[:200])
+        except Exception as e:
+            log.warning("ADB_KEY_PERSIST: error: %s", e)
+
     # ── Wake the VW app to trigger token refresh ────────────────────
     def _adb_check(self):
         """Verify ADB can reach the phone. Returns True if device is online."""
+        def _parse_devices(output):
+            """Parse 'adb devices' output into categorized lists."""
+            all_lines = [l for l in output.strip().splitlines()
+                         if l and not l.startswith("List")]
+            online = [l for l in all_lines if "\tdevice" in l]
+            unauth = [l for l in all_lines if "unauthorized" in l]
+            return online, unauth
+
         try:
             result = subprocess.run(
                 ["adb", "devices"], capture_output=True, text=True, timeout=5,
             )
-            lines = [l for l in result.stdout.strip().splitlines()
-                     if l and not l.startswith("List") and "device" in l]
-            if lines:
-                log.debug("ADB: device(s) online: %s", lines)
+            online, unauth = _parse_devices(result.stdout)
+
+            if online:
+                log.debug("ADB: device(s) online: %s", online)
                 return True
-            # No device — try reconnecting USB
+
+            # ── Device present but unauthorized ──
+            if unauth:
+                log.warning("ADB: device present but UNAUTHORIZED — "
+                            "approval needed on phone screen")
+                # Wait a bit in case user is about to tap Allow
+                for attempt in range(3):
+                    time.sleep(5)
+                    r = subprocess.run(
+                        ["adb", "devices"], capture_output=True,
+                        text=True, timeout=5)
+                    online2, _ = _parse_devices(r.stdout)
+                    if online2:
+                        log.info("ADB: device authorized after %ds wait: %s",
+                                 (attempt + 1) * 5, online2)
+                        self._persist_adb_key_on_phone()
+                        return True
+                log.error("ADB: device still unauthorized after 15 s wait — "
+                          "approve ADB debug prompt on phone")
+                return False
+
+            # ── No device at all — try reconnecting USB ──
             log.warning("ADB: no device found — running adb reconnect")
             subprocess.run(["adb", "kill-server"], capture_output=True, timeout=5)
             time.sleep(1)
@@ -4879,12 +4940,16 @@ img{{max-width:100%;height:auto}}</style></head>
             result2 = subprocess.run(
                 ["adb", "devices"], capture_output=True, text=True, timeout=5,
             )
-            lines2 = [l for l in result2.stdout.strip().splitlines()
-                      if l and not l.startswith("List") and "device" in l]
-            if lines2:
-                log.info("ADB: device reconnected: %s", lines2)
+            online3, unauth3 = _parse_devices(result2.stdout)
+            if online3:
+                log.info("ADB: device reconnected: %s", online3)
+                self._persist_adb_key_on_phone()
                 return True
-            log.error("ADB: still no device after reconnect")
+            if unauth3:
+                log.error("ADB: device back but UNAUTHORIZED after "
+                          "reconnect — approve ADB debug prompt on phone")
+            else:
+                log.error("ADB: still no device after reconnect")
             return False
         except Exception as e:
             log.error("ADB: device check failed: %s", e)
