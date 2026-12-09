@@ -4859,6 +4859,17 @@ img{{max-width:100%;height:auto}}</style></head>
             log.info("UI_RST: Maintenance mode OFF (keepalive restored)")
 
     # ── ADB key persistence on phone ───────────────────────────────
+    def _write_adb_heartbeat(self):
+        """Write a timestamp to the phone so a watchdog script can detect
+        when ADB stops working.  Best-effort; failures are debug-only."""
+        try:
+            subprocess.run(
+                ['adb', 'shell', 'su', '-c',
+                 'date +%s > /data/local/tmp/.adb_heartbeat'],
+                capture_output=True, timeout=5)
+        except Exception:
+            pass
+
     def _persist_adb_key_on_phone(self):
         """Push ADB public key to phone's adb_keys file so auth survives
         reboots and adbd restarts.  Called after every successful reconnect."""
@@ -4909,6 +4920,7 @@ img{{max-width:100%;height:auto}}</style></head>
 
             if online:
                 log.debug("ADB: device(s) online: %s", online)
+                self._write_adb_heartbeat()
                 return True
 
             # ── Device present but unauthorized ──
