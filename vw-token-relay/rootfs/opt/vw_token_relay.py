@@ -4864,8 +4864,8 @@ img{{max-width:100%;height:auto}}</style></head>
         when ADB stops working.  Best-effort; failures are debug-only."""
         try:
             subprocess.run(
-                ['adb', 'shell', 'su', '-c',
-                 'date +%s > /data/local/tmp/.adb_heartbeat'],
+                ['adb', 'shell',
+                 "su -c 'date +%s' > /data/local/tmp/.adb_heartbeat"],
                 capture_output=True, timeout=5)
         except Exception:
             pass
