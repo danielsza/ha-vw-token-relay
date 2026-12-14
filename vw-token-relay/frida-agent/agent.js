@@ -1,5 +1,3 @@
-import Java from "frida-java-bridge";
-
 // ── Frida globals ──
 // Module is shadowed by the bundler's Node.js polyfill.
 // Use Process (Frida-specific, never shadowed) to find native exports.
@@ -31,8 +29,11 @@ function findNativeExport(name) {
 //   (SSL_write, SSL_read, etc.) — no ART method structs touched, no
 //   CodeInfo corruption, no GC crash.
 //
-// Java is used ONLY for RPC exports (readSharedPrefs, signWithKeystore)
-// via Java.performNow — one-shot JNI calls, no ArtMethod modification.
+// v3.3: Java bridge REMOVED — frida-java-bridge crashes with SIGSEGV on
+// Android 16 (art::FindFieldJNI null pointer in ART runtime init).
+// Java-dependent RPC exports (readSharedPrefs, signWithKeystore, etc.)
+// now return stub errors. Core SSL interception is 100% native and
+// unaffected.
 //
 // No .implementation. No Java.registerClass. Pure native interception.
 
@@ -687,12 +688,14 @@ setInterval(function () {
 }, 120000);
 
 // ── Boot ──
-send({ type: 'status', msg: 'Agent v3.2 loaded — Native SSL + CTX ALPN hooks (GC-safe, no ART modification)' });
+send({ type: 'status', msg: 'Agent v3.3 loaded — Native SSL + CTX ALPN hooks (GC-safe, no Java bridge)' });
 installNativeHooks();
 
 // ── RPC exports ──
 // rehook/unhook are no-ops: native hooks are permanent and GC-safe.
-// Java RPC exports use Java.performNow (one-shot JNI, no ArtMethod modification).
+// Java bridge RPCs disabled in v3.3 — return stub errors.
+var _JAVA_STUB_ERROR = JSON.stringify({ error: 'Java bridge disabled in agent v3.3 (Android 16 ART crash)' });
+
 rpc.exports = {
     rehook: function () {
         return JSON.stringify({
@@ -714,7 +717,7 @@ rpc.exports = {
     hookStatus: function () {
         return JSON.stringify({
             hooked: _hooksInstalled,
-            approach: 'native_ssl_v3.2',
+            approach: 'native_ssl_v3.3_no_java',
             alpnForced: _alpnForced,
             alpnCtxForced: _alpnCtxForced,
             stats: { auth: _authCount, tokenResp: _tokenRespCount, apiResp: _apiRespCount },
@@ -726,7 +729,7 @@ rpc.exports = {
     getStats: function () {
         return JSON.stringify({
             hooksInstalled: _hooksInstalled,
-            approach: 'native_ssl_v3.2',
+            approach: 'native_ssl_v3.3_no_java',
             alpnForced: _alpnForced,
             alpnCtxForced: _alpnCtxForced,
             stats: { auth: _authCount, tokenResp: _tokenRespCount, apiResp: _apiRespCount },
@@ -736,138 +739,9 @@ rpc.exports = {
         });
     },
 
-    listKeystoreAliases: function () {
-        var retval = null;
-        Java.performNow(function () {
-            try {
-                var KeyStore = Java.use('java.security.KeyStore');
-                var ks = KeyStore.getInstance('AndroidKeyStore');
-                ks.load(null);
-                var aliases = ks.aliases();
-                var result = [];
-                while (aliases.hasMoreElements()) {
-                    result.push(aliases.nextElement().toString());
-                }
-                retval = JSON.stringify(result);
-            } catch (e) {
-                retval = JSON.stringify({ error: e.toString() });
-            }
-        });
-        return retval || JSON.stringify({ error: 'Java.performNow returned without setting result' });
-    },
-
-    readSharedPrefs: function (prefName) {
-        var retval = null;
-        Java.performNow(function () {
-            try {
-                var ActivityThread = Java.use('android.app.ActivityThread');
-                var app = ActivityThread.currentApplication();
-                var context = app.getApplicationContext();
-
-                if (!prefName || prefName === '') {
-                    var prefsDir = context.getFilesDir().getParent() + '/shared_prefs';
-                    var File = Java.use('java.io.File');
-                    var dir = File.$new(prefsDir);
-                    var files = dir.list();
-                    var names = [];
-                    if (files) {
-                        for (var i = 0; i < files.length; i++) {
-                            names.push(files[i].toString());
-                        }
-                    }
-                    retval = JSON.stringify({ prefs_dir: prefsDir, files: names });
-                    return;
-                }
-
-                var prefs = context.getSharedPreferences(prefName, 0);
-                var allEntries = prefs.getAll();
-                var map = {};
-                var iterator = allEntries.entrySet().iterator();
-                while (iterator.hasNext()) {
-                    var entry = iterator.next();
-                    map[entry.getKey().toString()] = entry.getValue() !== null ? entry.getValue().toString() : null;
-                }
-                retval = JSON.stringify({ name: prefName, entries: map });
-            } catch (e) {
-                retval = JSON.stringify({ error: e.toString() });
-            }
-        });
-        return retval || JSON.stringify({ error: 'Java.performNow returned without setting result' });
-    },
-
-    evalReactNative: function (jsCode) {
-        var retval = null;
-        Java.performNow(function () {
-            try {
-                var CatalystInstanceImpl = null;
-                try { CatalystInstanceImpl = Java.use('com.facebook.react.bridge.CatalystInstanceImpl'); } catch(e) {}
-
-                if (CatalystInstanceImpl) {
-                    Java.choose('com.facebook.react.bridge.CatalystInstanceImpl', {
-                        onMatch: function (instance) {
-                            retval = JSON.stringify({ found: true, msg: 'CatalystInstance found but direct JS eval not available.' });
-                        },
-                        onComplete: function () {}
-                    });
-                }
-
-                if (!retval) {
-                    var ReactContext = null;
-                    try { ReactContext = Java.use('com.facebook.react.bridge.ReactContext'); } catch(e) {}
-                    if (ReactContext) {
-                        Java.choose('com.facebook.react.bridge.ReactContext', {
-                            onMatch: function (ctx) {
-                                try {
-                                    var modules = ctx.getNativeModules();
-                                    var names = [];
-                                    var iter = modules.entrySet().iterator();
-                                    var count = 0;
-                                    while (iter.hasNext() && count < 50) {
-                                        names.push(iter.next().getKey().toString());
-                                        count++;
-                                    }
-                                    retval = JSON.stringify({ react_modules: names, total: modules.size() });
-                                } catch (e) {
-                                    retval = JSON.stringify({ error: 'module enum failed: ' + e });
-                                }
-                            },
-                            onComplete: function () {}
-                        });
-                    }
-                }
-                if (!retval) retval = JSON.stringify({ error: 'No React Native bridge found' });
-            } catch (e) {
-                retval = JSON.stringify({ error: e.toString() });
-            }
-        });
-        return retval || JSON.stringify({ error: 'Java.performNow returned without setting result' });
-    },
-
-    signWithKeystore: function (dataBase64, alias) {
-        var retval = null;
-        Java.performNow(function () {
-            try {
-                var KeyStore = Java.use('java.security.KeyStore');
-                var ks = KeyStore.getInstance('AndroidKeyStore');
-                ks.load(null);
-                var privateKey = ks.getKey(alias, null);
-                if (!privateKey) {
-                    retval = JSON.stringify({ error: 'No key found for alias: ' + alias });
-                    return;
-                }
-                var Signature = Java.use('java.security.Signature');
-                var sig = Signature.getInstance('SHA256withECDSA');
-                sig.initSign(privateKey);
-                var Base64 = Java.use('android.util.Base64');
-                var inputBytes = Base64.decode(dataBase64, 0);
-                sig.update(inputBytes);
-                var signatureBytes = sig.sign();
-                var resultB64 = Base64.encodeToString(signatureBytes, 2);
-                retval = JSON.stringify({ signature: resultB64.toString(), alias: alias });
-            } catch (e) {
-                retval = JSON.stringify({ error: e.toString() });
-            }
-        });
-        return retval || JSON.stringify({ error: 'Java.performNow returned without setting result' });
-    },
+    // ── Java bridge stubs (disabled in v3.3) ──
+    listKeystoreAliases: function () { return _JAVA_STUB_ERROR; },
+    readSharedPrefs: function (prefName) { return _JAVA_STUB_ERROR; },
+    evalReactNative: function (jsCode) { return _JAVA_STUB_ERROR; },
+    signWithKeystore: function (dataBase64, alias) { return _JAVA_STUB_ERROR; },
 };

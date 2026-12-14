@@ -2,8 +2,5 @@
   "name": "vw-frida-agent",
   "version": "1.0.0",
   "private": true,
-  "description": "Frida agent for VW token capture — compiled with frida-java-bridge",
-  "dependencies": {
-    "frida-java-bridge": "*"
-  }
+  "description": "Frida agent for VW token capture — pure native SSL hooks (no Java bridge)"
 }

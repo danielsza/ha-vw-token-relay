@@ -23,16 +23,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Compile Frida agent with bundled frida-java-bridge
-# (Java bridge is decoupled from Frida 17+ core runtime)
-COPY frida-agent/ /tmp/frida-agent/
-RUN cd /tmp/frida-agent \
-    && npm install --no-audit --no-fund \
-    && npx frida-compile agent.js -o /opt/compiled_agent.js \
-    && rm -rf /tmp/frida-agent
+# Copy Frida agent (v3.3: no Java bridge — pure native SSL hooks)
+# Java bridge removed due to SIGSEGV in art::FindFieldJNI on Android 16.
+# No frida-compile needed: agent has no npm imports.
+COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261021g-v1.53.7-near-expiry-guard" > /tmp/.build_marker
+RUN echo "force-rebuild-20261214-v1.59.4-no-java-bridge" > /tmp/.build_marker
 
 # Copy relay script and entrypoint
 COPY rootfs /
