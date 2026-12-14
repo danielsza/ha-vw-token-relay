@@ -9608,12 +9608,25 @@ fi
                                              payload.get("url"))
             self._publish_tokens()
             self._expect_gc_crash = True  # tokens captured; suppress reattach on ART GC crash
-            # v1.59.0: a fresh OIDC grant means login/refresh is working — clear
-            # the login-failure counter so a benign re-login doesn't escalate to PIF.
-            if self._consecutive_login_failures:
+            # v1.59.4: only clear the login-failure counter on a GENUINE grant
+            # (access/id token present).  A 401 error response — e.g. PI dropped to
+            # BASIC so VW returns "Unauthorized exception" at /oidc/v1/token — is a
+            # token_response too, and clearing on it masked repeated login failures,
+            # so the counter never reached the escalation threshold and the relay
+            # never auto-fixed (or notified about) a real PI loss.
+            _granted = False
+            try:
+                _tr_body = json.loads(payload.get("body") or "{}")
+                _granted = bool(_tr_body.get("access_token") or _tr_body.get("id_token"))
+            except Exception:
+                _granted = False
+            if _granted and self._consecutive_login_failures:
                 log.info("LOGIN: fresh OIDC grant captured — clearing login-failure "
                          "counter (was %d)", self._consecutive_login_failures)
                 self._consecutive_login_failures = 0
+            elif not _granted:
+                log.debug("TOKEN_RESP carried no grant (error/empty) — NOT clearing "
+                          "login-failure counter (=%d)", self._consecutive_login_failures)
 
         elif msg_type == "auth_header":
             self._store_token_from_header(payload["token"], payload["url"])
