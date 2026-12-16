@@ -500,6 +500,100 @@ rpc.exports = {
 
 # Path to compiled Frida agent (bundled frida-java-bridge for Frida 17+)
 COMPILED_AGENT_PATH = "/opt/compiled_agent.js"
+
+
+# ── uiautomator dump helpers (pure functions — see tests/) ────────
+_BOUNDS_RE = re.compile(r'\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]')
+
+
+def parse_bounds(bounds_str):
+    """'[x1,y1][x2,y2]' -> (x1, y1, x2, y2), or None if unparseable."""
+    m = _BOUNDS_RE.match(bounds_str or "")
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def bounds_tappable(bounds_str):
+    """True if the element has a non-zero on-screen area.
+
+    uiautomator reports elements that are covered by the soft keyboard (or
+    scrolled out of the viewport) with collapsed bounds, e.g. the OIDC
+    "Next" button as [335,1371][745,1371] — zero height, pinned to the
+    keyboard's top edge.  Tapping the "centre" of such a node lands on the
+    keyboard and the page never advances.
+    """
+    b = parse_bounds(bounds_str)
+    return bool(b) and b[2] > b[0] and b[3] > b[1]
+
+
+def ime_shown(dumpsys_input_method):
+    """Parse `dumpsys input_method`: True/False if the soft keyboard is
+    showing, None if the output doesn't say."""
+    out = dumpsys_input_method or ""
+    # Use the FIRST occurrence: newer Android versions append event history
+    # below the live service state, and a stale "=true" there must not
+    # count (a false positive makes _hide_keyboard press BACK and leave
+    # the login WebView).
+    for pattern in (r'\bmInputShown=(true|false)',
+                    r'\bmIsInputViewShown=(true|false)'):
+        m = re.search(pattern, out)
+        if m:
+            return m.group(1) == "true"
+    return None
+
+
+def find_password_field(xml_str, email=None):
+    """Pick the OIDC password input from a uiautomator dump.
+
+    Returns (cx, cy, bounds, attrs) or None.  Only tappable EditTexts are
+    considered, ranked: password="true" > resource-id containing
+    "password" > empty field.  A field already holding the account email is
+    never returned — that is the email page still showing, and typing the
+    password into it is what produced "email+password in the email box".
+    While such a field is on screen, an anonymous empty EditText is not
+    trusted either; only an explicit password field counts.
+    """
+    import xml.etree.ElementTree as ET
+    if not xml_str:
+        return None
+    try:
+        root = ET.fromstring(xml_str)
+    except ET.ParseError:
+        return None
+
+    email_l = (email or "").strip().lower()
+    email_page_visible = False
+    candidates = []  # (rank, order, (cx, cy, bounds, attrs))
+    for order, node in enumerate(root.iter("node")):
+        a = node.attrib
+        if "EditText" not in a.get("class", ""):
+            continue
+        bounds = a.get("bounds", "")
+        if not bounds_tappable(bounds):
+            continue
+        text = a.get("text", "").strip()
+        if email_l and text.lower() == email_l:
+            email_page_visible = True
+            continue
+        if a.get("password", "false") == "true":
+            rank = 0
+        elif "password" in a.get("resource-id", "").lower():
+            rank = 1
+        elif not text:
+            rank = 2
+        else:
+            continue  # unknown non-empty field — don't type a password into it
+        x1, y1, x2, y2 = parse_bounds(bounds)
+        candidates.append((rank, order,
+                           ((x1 + x2) // 2, (y1 + y2) // 2, bounds, a)))
+
+    if email_page_visible:
+        candidates = [c for c in candidates if c[0] < 2]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    return candidates[0][2]
+
+
 class VWTokenRelay:
     def __init__(self, mqtt_host, mqtt_port=1883, mqtt_user=None, mqtt_pass=None,
                  vw_email=None, vw_password=None, vw_spin=None,
@@ -520,6 +614,7 @@ class VWTokenRelay:
 
         # PIF health tracking
         self._last_token_time = None  # set on every fresh token capture
+        self._started_at = datetime.now()  # staleness baseline until then
         self._pif_reboot_cooldown = None  # prevent reboot loops
         self._pif_fix_attempts = 0        # count consecutive auto-fix cycles
         self._entry_stuck_count = 0       # consecutive EntryActivity stuck events
@@ -4885,12 +4980,17 @@ img{{max-width:100%;height:auto}}</style></head>
                 log.warning("ADB_KEY_PERSIST: push failed: %s",
                             r1.stderr.decode(errors="replace")[:200])
                 return
+            # adb joins its arguments into one line for the phone's shell, so
+            # the whole command has to be quoted for su, or only "cat" runs as
+            # root. adbkey.pub has no trailing newline: the echoes keep the key
+            # on its own line.
+            keys = "/data/misc/adb/adb_keys"
+            script = (
+                f"{{ echo; cat /data/local/tmp/adbkey.pub; echo; }} >> {keys} && "
+                f"sort -u -o {keys} {keys} && "
+                f"chmod 640 {keys} && chown system:shell {keys}")
             r2 = subprocess.run(
-                ["adb", "shell", "su", "-c",
-                 "cat /data/local/tmp/adbkey.pub >> /data/misc/adb/adb_keys && "
-                 "sort -u -o /data/misc/adb/adb_keys /data/misc/adb/adb_keys && "
-                 "chmod 640 /data/misc/adb/adb_keys && "
-                 "chown system:shell /data/misc/adb/adb_keys"],
+                ["adb", "shell", f"su -c '{script}'"],
                 capture_output=True, text=True, timeout=15)
             if r2.returncode == 0:
                 log.info("ADB_KEY_PERSIST: key persisted on phone "
@@ -6358,7 +6458,7 @@ img{{max-width:100%;height:auto}}</style></head>
             if self.script:
                 try:
                     # List all prefs files
-                    prefs_list = self.script.exports_sync.read_shared_prefs("")
+                    prefs_list = self._rpc("read_shared_prefs", "")
                     prefs_data = json.loads(prefs_list)
                     log.info("DUMP_UI prefs files: %s", json.dumps(prefs_data.get("files", []))[:500])
 
@@ -7567,11 +7667,21 @@ img{{max-width:100%;height:auto}}</style></head>
 
     def _tap_element(self, xml_str, desc, text=None, content_desc=None,
                      resource_id=None, class_name=None, index=0):
-        """Find element in UI XML and tap its center. Returns True if tapped."""
+        """Find element in UI XML and tap its center. Returns True if tapped.
+
+        v1.58.1: zero-area matches (covered by the soft keyboard or outside
+        the viewport) are skipped — tapping them always misses.
+        """
         elems = self._find_ui_elements(xml_str, text=text, content_desc=content_desc,
                                        resource_id=resource_id, class_name=class_name)
-        if elems and index < len(elems):
-            cx, cy, bounds, attrs = elems[index]
+        visible = [e for e in elems if bounds_tappable(e[2])]
+        if len(visible) < len(elems):
+            log.info("AUTO_LOGIN: %s — ignoring %d zero-area match(es) %s "
+                     "(behind keyboard or off-screen)", desc,
+                     len(elems) - len(visible),
+                     [e[2] for e in elems if not bounds_tappable(e[2])][:3])
+        if visible and index < len(visible):
+            cx, cy, bounds, attrs = visible[index]
             log.info("AUTO_LOGIN: tap_element(%d,%d) %s [%s] text='%s'",
                      cx, cy, desc, bounds, attrs.get("text", "")[:50])
             subprocess.run(["adb", "shell", "su", "-c",
@@ -7580,9 +7690,32 @@ img{{max-width:100%;height:auto}}</style></head>
             return True
         else:
             search = text or content_desc or resource_id or class_name
-            log.warning("AUTO_LOGIN: element NOT FOUND: %s (search=%s, found=%d)",
-                        desc, search, len(elems))
+            log.warning("AUTO_LOGIN: element NOT FOUND: %s (search=%s, found=%d, "
+                        "tappable=%d)", desc, search, len(elems), len(visible))
             return False
+
+    def _keyboard_shown(self):
+        """True/False if the soft keyboard is showing, None if unknown."""
+        try:
+            r = subprocess.run(["adb", "shell", "dumpsys", "input_method"],
+                               capture_output=True, text=True, timeout=15)
+            return ime_shown(r.stdout)
+        except Exception as e:
+            log.debug("AUTO_LOGIN: dumpsys input_method failed: %s", e)
+            return None
+
+    def _hide_keyboard(self):
+        """Close the soft keyboard so the WebView lays out its buttons above
+        it.  BACK is sent only when the keyboard is confirmed visible — with
+        no keyboard up, BACK would navigate out of the login WebView."""
+        shown = self._keyboard_shown()
+        log.info("AUTO_LOGIN: soft keyboard shown=%s", shown)
+        if shown:
+            subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"],
+                           capture_output=True, timeout=10)
+            time.sleep(1.5)
+            return True
+        return False
 
     def _auto_login(self):
         """Automated login flow: restart app → fill WebView credentials.
@@ -7626,6 +7759,35 @@ img{{max-width:100%;height:auto}}</style></head>
                  f"input swipe {x1} {y1} {x2} {y2} {ms}"],
                 capture_output=True, timeout=10)
             time.sleep(1)
+
+        def _keyevent(*keys):
+            subprocess.run(["adb", "shell", "input", "keyevent", *keys],
+                           capture_output=True, timeout=10)
+            time.sleep(1)
+
+        def _clear_text(existing, desc=""):
+            """Delete text already in the focused field so we don't append."""
+            if not existing:
+                return
+            log.info("AUTO_LOGIN: clearing %d pre-filled char(s) in %s field",
+                     len(existing), desc)
+            _keyevent("KEYCODE_MOVE_END")
+            _keyevent(*(["KEYCODE_DEL"] * (len(existing) + 5)))
+
+        def _wait_for_password_field(timeout=15, interval=3):
+            """Poll until a real password field is on screen.
+            Returns (xml, (cx, cy, bounds, attrs)) or (last_xml, None)."""
+            start = time.time()
+            last_xml = None
+            while time.time() - start < timeout:
+                time.sleep(interval)
+                last_xml = self._dump_ui_xml()
+                pwd = find_password_field(last_xml, self.vw_email)
+                if pwd:
+                    log.info("AUTO_LOGIN: password page ready after %.1fs",
+                             time.time() - start)
+                    return last_xml, pwd
+            return last_xml, None
 
         def _get_activity():
             try:
@@ -7919,12 +8081,20 @@ img{{max-width:100%;height:auto}}</style></head>
             _log_ui_elements(xml, "oidc_email_page")
 
             # Tap email input field
-            email_tapped = False
-            for search in [
+            email_searches = [
                 {"resource_id": "input_email"},
                 {"class_name": "android.widget.EditText"},
                 {"resource_id": "email"},
-            ]:
+            ]
+            email_prefill = ""
+            for search in email_searches:
+                hits = [e for e in self._find_ui_elements(xml, **search)
+                        if bounds_tappable(e[2])]
+                if hits:
+                    email_prefill = hits[0][3].get("text", "")
+                    break
+            email_tapped = False
+            for search in email_searches:
                 if self._tap_element(xml, "email field", **search):
                     email_tapped = True
                     break
@@ -7933,58 +8103,74 @@ img{{max-width:100%;height:auto}}</style></head>
                 _tap(360, 834, "email field fallback (known coords)")
 
             time.sleep(1)
+            _clear_text(email_prefill, "email")
             _input_text(self.vw_email, "email")
             time.sleep(1)
 
-            # Tap Next button
-            xml = self._dump_ui_xml()
-            next_tapped = False
-            for search in [
-                {"resource_id": "next-btn"},
-                {"text": "Next"},
-            ]:
-                if self._tap_element(xml, "Next button", **search):
-                    next_tapped = True
+            # v1.58.1: Advance past the email page and CONFIRM the password
+            # page is up before typing the password anywhere.  With the soft
+            # keyboard open, uiautomator can report the Next button as a
+            # zero-height node at the keyboard's top edge; tapping it missed,
+            # the page never advanced, and the old "any EditText" fallback
+            # then typed the password into the email field.
+            pwd = None
+            for next_attempt in (1, 2):
+                self._hide_keyboard()
+                xml = self._dump_ui_xml()
+                next_tapped = False
+                if next_attempt == 1:
+                    for search in [
+                        {"resource_id": "next-btn"},
+                        {"text": "Next"},
+                    ]:
+                        if self._tap_element(xml, "Next button", **search):
+                            next_tapped = True
+                            break
+                else:
+                    # Re-focus the email field so Enter goes to the form
+                    for search in email_searches:
+                        if self._tap_element(xml, "email field (refocus)", **search):
+                            time.sleep(1)
+                            break
+                if not next_tapped:
+                    log.info("AUTO_LOGIN: submitting email page with Enter "
+                             "(attempt %d)", next_attempt)
+                    _keyevent("KEYCODE_ENTER")
+
+                # Step 7: Wait for the password page
+                log.info("AUTO_LOGIN: Step 7 — Waiting for password page "
+                         "(attempt %d)...", next_attempt)
+                xml, pwd = _wait_for_password_field(timeout=15, interval=3)
+                if pwd:
                     break
-            if not next_tapped:
-                # Known fallback coords: Next at [229,1058][490,1140] → center(360,1099)
-                _tap(360, 1099, "Next button fallback (known coords)")
-
-            time.sleep(5)  # Wait for password page
-
-            # Step 7: Enter password
-            log.info("AUTO_LOGIN: Step 7 — Entering password...")
-
-            # Wait for password field to appear
-            xml, found = _wait_for_ui_element(
-                "password input", timeout=15, interval=3,
-                resource_id="input_password")
-
-            if not found:
-                xml, found = _wait_for_ui_element(
-                    "any EditText", timeout=10, interval=2,
-                    class_name="android.widget.EditText")
+                log.warning("AUTO_LOGIN: still on email page after "
+                            "attempt %d", next_attempt)
 
             _log_ui_elements(xml, "oidc_password_page")
 
-            pwd_tapped = False
-            for search in [
-                {"resource_id": "input_password"},
-                {"class_name": "android.widget.EditText"},
-                {"resource_id": "password"},
-            ]:
-                if self._tap_element(xml, "password field", **search):
-                    pwd_tapped = True
-                    break
-            if not pwd_tapped:
-                # Same approx coords as email field
-                _tap(360, 834, "password field fallback")
+            if not pwd:
+                log.error("AUTO_LOGIN: email page did not advance — aborting "
+                          "before entering the password")
+                self.mqttc.publish(
+                    f"{MQTT_TOPIC_PREFIX}/auto_login",
+                    json.dumps({"status": "error",
+                                "msg": "OIDC email page did not advance "
+                                       "to password page"}),
+                )
+                return
 
-            time.sleep(1)
+            log.info("AUTO_LOGIN: Step 7 — Entering password...")
+            cx, cy, bounds, attrs = pwd
+            log.info("AUTO_LOGIN: password field [%s] id='%s' password=%s",
+                     bounds, attrs.get("resource-id", "")[-40:],
+                     attrs.get("password", "?"))
+            _tap(cx, cy, "password field")
+            _clear_text(attrs.get("text", ""), "password")
             _input_text(self.vw_password, "password")
             time.sleep(1)
 
-            # Submit login — try Next/Login button
+            # Submit login — try Next/Login button (tappable only), else Enter
+            self._hide_keyboard()
             xml = self._dump_ui_xml()
             _log_ui_elements(xml, "after_password")
             submit_tapped = False
@@ -7999,7 +8185,11 @@ img{{max-width:100%;height:auto}}</style></head>
                     submit_tapped = True
                     break
             if not submit_tapped:
-                _tap(360, 1099, "submit fallback (known coords)")
+                refocus = find_password_field(xml, self.vw_email)
+                if refocus:
+                    _tap(refocus[0], refocus[1], "password field (refocus)")
+                log.info("AUTO_LOGIN: submitting password page with Enter")
+                _keyevent("KEYCODE_ENTER")
 
             log.info("AUTO_LOGIN: Waiting for OIDC redirect...")
             time.sleep(30)  # Wait for OIDC redirect + app load (30s for slow connections)
@@ -10104,6 +10294,35 @@ fi
 
         return True
 
+    def _rpc(self, name, *args, timeout=15):
+        """Call a Frida agent RPC without waiting forever.
+
+        exports_sync has no timeout of its own. If the app's process stops
+        running (still alive, so no detach fires), the call blocks until
+        Android kills the app, and the keepalive thread blocks with it.
+        Raises TimeoutError; the abandoned daemon thread ends when the app
+        process does.
+        """
+        script = self.script
+        result = {}
+
+        def _call():
+            try:
+                result["value"] = getattr(script.exports_sync, name)(*args)
+            except Exception as e:
+                result["error"] = e
+
+        t = threading.Thread(target=_call, daemon=True, name=f"rpc-{name}")
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            log.warning("FRIDA_RPC: %s gave no answer in %ss — app process "
+                        "is not responding", name, timeout)
+            raise TimeoutError(f"Frida RPC {name} timed out")
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+
     def _rehook_frida(self):
         """Call the agent's rehook() RPC and return diagnostic data.
 
@@ -10115,7 +10334,7 @@ fi
         if self.script is None:
             return False
         try:
-            raw = self.script.exports_sync.rehook()
+            raw = self._rpc("rehook")
             import json as _json
             result = _json.loads(raw)
             status = result.get('status', 'unknown')
@@ -10176,7 +10395,7 @@ fi
         found_something = False
         try:
             # Step 1: List all SharedPreferences files
-            raw = self.script.exports_sync.read_shared_prefs("")
+            raw = self._rpc("read_shared_prefs", "")
             import json as _json
             listing = _json.loads(raw)
             if "error" in listing:
@@ -10199,7 +10418,7 @@ fi
                 # Strip .xml extension for SharedPreferences name
                 pref_name = pf.replace(".xml", "")
                 try:
-                    raw = self.script.exports_sync.read_shared_prefs(pref_name)
+                    raw = self._rpc("read_shared_prefs", pref_name)
                     pdata = _json.loads(raw)
                     if "error" in pdata:
                         continue
@@ -10273,7 +10492,7 @@ fi
         if self.script is None:
             return False
         try:
-            raw = self.script.exports_sync.getStats()
+            raw = self._rpc("getStats")
             import json as _json
             result = _json.loads(raw)
             diag = result.get('diag', {})
@@ -10389,6 +10608,54 @@ fi
                     return False  # this token is expiring/expired
             if self.global_expiry and now >= self.global_expiry - timedelta(minutes=10):
                 return False  # global token is expiring/expired
+        return True
+
+    def _handle_pending_login(self):
+        """Give a login screen time to finish, then fill it in.
+
+        Returns True while the caller must not restart the app.  Every restart
+        throws away the login page, so without this the recoveries for stale
+        tokens keep a logged-out app from ever reaching auto-login.
+        """
+        if not self._login_flow_active or self._maintenance.is_set():
+            return False
+        with self._lock:
+            expiries = [t["expiry"] for t in self.tokens.values()]
+            if self.global_expiry:
+                expiries.append(self.global_expiry)
+        if expiries and max(expiries) > datetime.now():
+            self._login_flow_active = None  # a valid token: login succeeded
+            return False
+
+        login_age = (datetime.now() - self._login_flow_active).total_seconds()
+        if login_age < 150:  # v1.59.0: 2.5 min (was 5)
+            log.info("Login flow active (%.0fs ago) — suppressing "
+                     "force-restart to let login complete", login_age)
+            time.sleep(30)
+            return True
+
+        # v1.53.15: Login flow stale — the WebView didn't complete on its
+        # own.  Fill in email/password instead of force-restarting.
+        log.warning("Login flow stale (%.0fs ago) — triggering auto-login "
+                    "to fill credentials", login_age)
+        self._login_flow_active = None
+        try:
+            self._auto_login()
+        except Exception as e:
+            log.error("Auto-login from stale login flow failed: %s", e)
+        time.sleep(15)
+        if self._tokens_are_fresh():
+            log.info("Token flow recovered after auto-login from stale login")
+            self._recovery_attempts_since_success = 0
+            self._consecutive_api_failures = 0
+            self._consecutive_login_failures = 0
+        else:
+            # Repeated failures here are the signal that PI may be lost
+            # (the OIDC token exchange needs a valid PI token).
+            self._consecutive_login_failures += 1
+            log.warning("AUTO-LOGIN: no fresh tokens after re-login "
+                        "— consecutive login failures=%d",
+                        self._consecutive_login_failures)
         return True
 
     def _token_pipeline_active(self):
@@ -10812,6 +11079,10 @@ fi
                         silent_detach_age, detach_threshold,
                         has_direct_refresh, ssl_active)
 
+            # Must run before anything below that restarts the app
+            if self._handle_pending_login():
+                continue
+
             # ── Consumer-starvation guard (v1.58.0) ──────────────────
             # The silent-detach check above keys on _last_token_time,
             # which is bumped by ANY auth_header bearer token the app
@@ -10992,47 +11263,8 @@ fi
                     continue
 
                 # ── Check if login flow is active — don't kill it ──
-                if self._login_flow_active:
-                    login_age = (datetime.now() - self._login_flow_active
-                                 ).total_seconds()
-                    if login_age < 150:  # v1.59.0: 2.5 min (was 5) — recover a stuck login faster
-                        log.info("Login flow active (%.0fs ago) — "
-                                 "suppressing force-restart to let "
-                                 "login complete", login_age)
-                        time.sleep(30)
-                        continue
-                    else:
-                        # v1.53.15: Login flow stale — the WebView
-                        # didn't complete on its own.  Trigger auto-
-                        # login to fill email/password instead of
-                        # force-restarting (which just cycles back to
-                        # the same stuck login screen).
-                        log.warning(
-                            "Login flow stale (%.0fs ago) — triggering "
-                            "auto-login to fill credentials", login_age)
-                        self._login_flow_active = None
-                        try:
-                            self._auto_login()
-                        except Exception as e:
-                            log.error("Auto-login from stale login "
-                                      "flow failed: %s", e)
-                        time.sleep(15)
-                        if self._tokens_are_fresh():
-                            log.info("Token flow recovered after "
-                                     "auto-login from stale login")
-                            no_token_count = 0
-                            self._recovery_attempts_since_success = 0
-                            self._consecutive_api_failures = 0
-                            self._consecutive_login_failures = 0  # v1.59.0: login succeeded
-                        else:
-                            # v1.59.0: login attempt did not produce fresh tokens.
-                            # Repeated failures here are the signal that PI may be
-                            # lost (OIDC token exchange needs a valid PI token).
-                            self._consecutive_login_failures += 1
-                            log.warning("AUTO-LOGIN: no fresh tokens after re-login "
-                                        "— consecutive login failures=%d",
-                                        self._consecutive_login_failures)
-                        continue
+                if self._handle_pending_login():
+                    continue
 
                 # ── Step 2: force-restart the app + reattach Frida (~35s) ──
                 no_token_count += 1
@@ -11186,8 +11418,11 @@ fi
             # Only notify the user (via 'critical' status) after auto-fix has been
             # attempted and failed — not on the first degradation.
             pif_status = "healthy"
-            if self._last_token_time:
-                token_age_min = (datetime.now() - self._last_token_time).total_seconds() / 60
+            # Count from startup until the first token, so a relay that starts
+            # with the phone already broken still tries to recover.
+            since = self._last_token_time or self._started_at
+            if since:
+                token_age_min = (datetime.now() - since).total_seconds() / 60
                 cooldown_ok = (
                     self._pif_reboot_cooldown is None
                     or (datetime.now() - self._pif_reboot_cooldown).total_seconds() > 1800  # 30min cooldown
@@ -11209,7 +11444,8 @@ fi
                     if self._pif_fix_attempts > 0:
                         log.info("PIF HEALTH: Token refreshed after %d fix attempt(s)", self._pif_fix_attempts)
                     self._pif_fix_attempts = 0
-                    self._consecutive_login_failures = 0
+                    if self._last_token_time:  # not the startup baseline
+                        self._consecutive_login_failures = 0
                 elif token_age_min > 45 and login_recovering:
                     # App is logged out and auto-login still has a real chance —
                     # not a PI failure.  Suppress the PIF escalation + user alarm.
@@ -11399,3 +11635,4 @@ if __name__ == "__main__":
     except Exception as e:
         log.error("FATAL unhandled exception: %s", e, exc_info=True)
         sys.exit(1)
+

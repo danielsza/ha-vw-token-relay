@@ -22,6 +22,61 @@ if ! adb devices 2>/dev/null | grep -q "device$"; then
     exit 1
 fi
 
+# ── AlwaysStrong (installs as module id "tricky_store") ──
+# Handled on its own: it keeps the fingerprint in four files, and the system
+# props must match it or VW rejects the login. No reboot is needed (killpi.sh
+# reloads it), which also avoids leaving the phone at its lock-screen PIN.
+# "autopif4.sh -m" keeps the current Pixel model while it is still in beta.
+if adb shell "su -c 'test -f /data/adb/modules/tricky_store/autopif4.sh'" 2>/dev/null; then
+    echo "PIF: Found AlwaysStrong"
+
+    # Runs on the phone as root; sent base64-encoded to avoid quoting problems
+    PHONE_SCRIPT=$(cat <<'EOS'
+M=/data/adb/modules/tricky_store
+T=/data/adb/tricky_store
+fp() { grep -m1 '^FINGERPRINT=' "$1" 2>/dev/null | cut -d= -f2-; }
+
+sh $M/autopif4.sh -m 2>&1 || { echo "AS_RESULT=failed"; exit 1; }
+NEW=$(fp $M/custom.pif.prop)
+[ -n "$NEW" ] || { echo "AS_RESULT=failed"; exit 1; }
+OLD=$(getprop ro.build.fingerprint)
+
+cp $M/custom.pif.prop $M/pif.prop
+cp $M/custom.pif.prop $T/custom.pif.prop
+cp $M/custom.pif.prop $T/pif.prop
+
+MODPATH=$M sh $M/prop_unify.sh >/dev/null 2>&1
+for p in build vendor.build system.build bootimage.build odm.build product.build system_ext.build; do
+    resetprop -n ro.$p.fingerprint "$NEW"
+done
+sh $M/killpi.sh
+
+if [ "$OLD" != "$NEW" ]; then
+    # Apps take Build.* from zygote, which read the props when it started, so
+    # force-stopping the app is not enough. frida-server goes stale across the
+    # restart; the relay starts a new one.
+    setprop ctl.restart zygote
+    killall frida-server 2>/dev/null
+    echo "AS_RESULT=changed $NEW"
+else
+    echo "AS_RESULT=unchanged $NEW"
+fi
+EOS
+)
+    B64=$(printf '%s\n' "$PHONE_SCRIPT" | base64 | tr -d '\n')
+    OUTPUT=$(adb shell "su -c 'echo $B64 | base64 -d | sh'" 2>&1 | tr -d '\r')
+    echo "$OUTPUT" | sed 's/^/PIF:   /'
+
+    case "$OUTPUT" in
+        *AS_RESULT=changed*|*AS_RESULT=unchanged*)
+            echo "PIF: Update complete"
+            exit 0 ;;
+        *)
+            echo "PIF: AlwaysStrong fingerprint update failed"
+            exit 1 ;;
+    esac
+fi
+
 # ── Detect PIF module and variant ──
 PIF_DIR=""
 PIF_VARIANT=""
@@ -180,3 +235,4 @@ fi
 
 echo "PIF: Update complete"
 exit 0
+
