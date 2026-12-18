@@ -9957,7 +9957,10 @@ fi
             # Enhanced diagnostics from agent v3.2+
             debug_msg = payload.get("msg", "unknown")
             if debug_msg == "oidc_request":
+                hdrs = payload.get("headers", "")
                 log.info("FRIDA_OIDC: %s request to %s", payload.get("method", "?"), payload.get("url", "?"))
+                if hdrs:
+                    log.info("FRIDA_OIDC_HEADERS: %s", hdrs[:1500])
             elif debug_msg == "oidc_response_complete":
                 log.info("FRIDA_OIDC: response complete url=%s status=%s bodyLen=%s gzip=%s",
                          payload.get("url", "?"), payload.get("status", "?"),
