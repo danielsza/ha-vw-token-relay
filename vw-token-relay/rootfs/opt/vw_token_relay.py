@@ -11563,7 +11563,7 @@ fi
         threading.Thread(target=_startup_prop_check, daemon=True).start()
 
         log.info("=" * 60)
-        log.info("VW Token Relay v1.53.18 running%s", " (NO FRIDA)" if not frida_ok else "")
+        log.info("VW Token Relay v1.60.1 running%s", " (NO FRIDA)" if not frida_ok else "")
         log.info("  MQTT: %s:%d", self.mqtt_host, self.mqtt_port)
         log.info("  Topics:")
         log.info("    %s/tokens       — current token state (retained)", MQTT_TOPIC_PREFIX)
