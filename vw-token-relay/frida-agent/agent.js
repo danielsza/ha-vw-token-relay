@@ -245,7 +245,9 @@ function installNativeHooks() {
 
                 // ── Track OIDC requests for diagnostics ──
                 if (path.indexOf('/oidc/') !== -1) {
-                    send({ type: 'hook_debug', msg: 'oidc_request', method: method, url: url });
+                    // Extract ALL request headers for OIDC calls (identity mismatch diag)
+                    var hdrBlock = data.split('\r\n\r\n')[0];
+                    send({ type: 'hook_debug', msg: 'oidc_request', method: method, url: url, headers: hdrBlock });
                 }
 
                 // ── Extract POST body ──
