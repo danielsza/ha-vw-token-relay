@@ -85,8 +85,8 @@ VW_API_HEADERS = {
     "x-app-uuid": "ff11f6c3-d7b8-4a93-aac7-475783fab95b",
     "x-user-country": VW_USER_COUNTRY,
     "x-app-version": VW_APP_VERSION,
-    "x-app-device-model": "Pixel 11",
-    "x-app-device-os": "37",
+    "x-app-device-model": "moto g15",
+    "x-app-device-os": "35",
     "x-user-locale": VW_USER_LOCALE,
     "Content-Type": "application/json;charset=UTF-8",
 }
