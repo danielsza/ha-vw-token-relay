@@ -109,6 +109,9 @@ export BASE_URL="${BASE_URL}"
 export LOG_LEVEL="${LOG_LEVEL}"
 export PYTHONUNBUFFERED=1
 
+# Ensure ADB uses our persistent key for device authentication
+export ADB_VENDOR_KEYS="${DATA_ANDROID}/adbkey"
+
 # Build relay command args
 CMD="/opt/venv/bin/python3 -u /opt/vw_token_relay.py"
 CMD="${CMD} --mqtt-host ${MQTT_HOST}"
@@ -782,10 +785,12 @@ print('Saved /data/stock_boot.img',flush=True)
 }
 
 # ── Fix missing su binary via recovery mode ──
-# When Magisk's su binary is not available (e.g. zygisksu module disabled),
-# boots into recovery to re-enable it. Recovery ADB runs as root, so we can
-# modify /data/adb/modules/ paths that the shell user cannot access normally.
-# Uses a flag file to prevent infinite recovery loops.
+# Checks if su/root access is available and tries non-disruptive fixes.
+# DOES NOT reboot the phone — reboots cause ADB authorization loss on this
+# device and the LineageOS recovery doesn't expose ADB shell anyway.
+# Instead: tries alternative su paths, tries to find Magisk Manager app,
+# and if nothing works, continues without root (Frida can still attempt
+# direct start, and MQTT commands remain available for manual fixing).
 fix_missing_su() {
     # Quick test: can we run su?
     if adb shell "su -c 'id'" 2>/dev/null | grep -q "uid=0"; then
@@ -793,126 +798,83 @@ fix_missing_su() {
         return 0
     fi
 
-    echo "SU: Root access NOT available — su binary missing"
+    echo "SU: Root access NOT available — su binary not in PATH"
 
-    # Check if we already tried recovery this boot cycle
-    SU_FIX_FLAG="/data/.su_recovery_attempted"
-    if [ -f "${SU_FIX_FLAG}" ]; then
-        echo "SU: Recovery already attempted this cycle — skipping to prevent loop"
-        echo "SU: WARNING — su is still missing after recovery fix attempt"
-        return 1
-    fi
-
-    # Set flag to prevent loops
-    touch "${SU_FIX_FLAG}"
-    echo "SU: Attempting recovery mode fix..."
-
-    # Check which modules have disable files
-    echo "SU: Checking disabled modules that might provide su..."
-
-    # Reboot to recovery mode
-    echo "SU: Rebooting phone to recovery mode..."
-    adb reboot recovery 2>/dev/null || true
-    sleep 10
-
-    # Wait for recovery ADB (up to 90s)
-    echo "SU: Waiting for recovery ADB connection..."
-    SU_WAIT=0
-    SU_TIMEOUT=90
-    while ! adb devices 2>/dev/null | grep -qE "(recovery|device)$"; do
-        sleep 5
-        SU_WAIT=$((SU_WAIT + 5))
-        if [ "$((SU_WAIT % 15))" -eq 0 ]; then
-            echo "SU: Recovery wait ${SU_WAIT}s: $(adb devices 2>&1 | tail -1)"
-        fi
-        if [ "${SU_WAIT}" -ge "${SU_TIMEOUT}" ]; then
-            echo "SU: WARNING — recovery mode not detected after ${SU_TIMEOUT}s"
-            echo "SU: Attempting normal reboot..."
-            adb reboot 2>/dev/null || true
-            sleep 30
-            rm -f "${SU_FIX_FLAG}"
-            return 1
+    # ── Strategy 1: Try alternative su binary paths ──
+    echo "SU: Trying alternative su binary paths..."
+    for SU_PATH in \
+        /debug_ramdisk/su \
+        /debug_ramdisk/.magisk/su \
+        /debug_ramdisk/.magisk/busybox/su \
+        /system/xbin/su \
+        /system/bin/.ext/su \
+        /sbin/su \
+        /data/adb/magisk/su \
+        /data/adb/magisk/magisk64; do
+        SU_TEST=$(adb shell "${SU_PATH} -c 'id'" 2>/dev/null | tr -d '\r')
+        if echo "${SU_TEST}" | grep -q "uid=0"; then
+            echo "SU: Found working su at ${SU_PATH}!"
+            # Create a wrapper script in /data/local/tmp for convenience
+            adb shell "echo '#!/system/bin/sh' > /data/local/tmp/su_wrapper.sh && echo 'exec ${SU_PATH} \"\$@\"' >> /data/local/tmp/su_wrapper.sh && chmod 755 /data/local/tmp/su_wrapper.sh" 2>/dev/null
+            return 0
         fi
     done
-    echo "SU: Recovery mode connected after ${SU_WAIT}s"
-    sleep 3
+    echo "SU: No alternative su paths found"
 
-    # In recovery, ADB usually runs as root. Try to fix disabled modules.
-    # Priority: re-enable zygisksu which provides the su binary
-    echo "SU: Attempting to re-enable zygisksu module..."
-    adb shell "rm -f /data/adb/modules/zygisksu/disable" 2>&1
-    SU_FIX_RC=$?
-    echo "SU: zygisksu disable removal rc=${SU_FIX_RC}"
-
-    # Verify the fix
-    if ! adb shell "test -f /data/adb/modules/zygisksu/disable" 2>/dev/null; then
-        echo "SU: zygisksu disable file removed successfully"
-    else
-        echo "SU: WARNING — could not remove zygisksu disable file"
-        # Try alternative: check if data needs mounting first
-        echo "SU: Trying to mount /data first..."
-        adb shell "mount /data 2>/dev/null; mount -o rw,remount /data 2>/dev/null" 2>&1
-        adb shell "rm -f /data/adb/modules/zygisksu/disable" 2>&1
-        if ! adb shell "test -f /data/adb/modules/zygisksu/disable" 2>/dev/null; then
-            echo "SU: zygisksu disable file removed after mount"
-        else
-            echo "SU: FAILED to remove zygisksu disable file even after mount"
+    # ── Strategy 2: Try magisk64 binary directly ──
+    echo "SU: Looking for magisk binary..."
+    MAGISK_BIN=$(adb shell "find /debug_ramdisk /data/adb/magisk 2>/dev/null -name 'magisk64' -o -name 'magisk32' | head -1" 2>/dev/null | tr -d '\r')
+    if [ -n "${MAGISK_BIN}" ]; then
+        echo "SU: Found magisk binary at ${MAGISK_BIN}"
+        SU_TEST=$(adb shell "${MAGISK_BIN} su -c 'id'" 2>/dev/null | tr -d '\r')
+        if echo "${SU_TEST}" | grep -q "uid=0"; then
+            echo "SU: magisk binary provides root!"
+            return 0
         fi
+        echo "SU: magisk binary found but su subcommand failed"
     fi
 
-    # Also list what's in the modules dir for diagnostics
-    echo "SU: Module state in recovery:"
-    adb shell "ls -la /data/adb/modules/*/disable 2>/dev/null || echo 'no disable files found'" 2>&1
-    adb shell "ls /data/adb/modules/ 2>/dev/null || echo 'cannot list modules'" 2>&1
-
-    # Reboot to normal mode
-    echo "SU: Rebooting to normal mode..."
-    adb reboot 2>/dev/null || true
-    sleep 15
-
-    # Wait for normal boot (up to 3 minutes)
-    echo "SU: Waiting for normal boot..."
-    SU_WAIT=0
-    SU_TIMEOUT=180
-    while ! adb devices 2>/dev/null | grep -q "device$"; do
-        sleep 5
-        SU_WAIT=$((SU_WAIT + 5))
-        if [ "$((SU_WAIT % 30))" -eq 0 ]; then
-            echo "SU: Boot wait ${SU_WAIT}s: $(adb devices 2>&1 | tail -1)"
-        fi
-        if [ "${SU_WAIT}" -ge "${SU_TIMEOUT}" ]; then
-            echo "SU: WARNING — phone did not come back after ${SU_TIMEOUT}s"
-            rm -f "${SU_FIX_FLAG}"
-            return 1
-        fi
-    done
-    echo "SU: Phone back after ${SU_WAIT}s"
-
-    # Wait for boot to complete
-    echo "SU: Waiting for boot_completed..."
-    SU_WAIT=0
-    SU_TIMEOUT=120
-    while [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; do
-        sleep 5
-        SU_WAIT=$((SU_WAIT + 5))
-        if [ "${SU_WAIT}" -ge "${SU_TIMEOUT}" ]; then
-            echo "SU: WARNING — boot_completed not set after ${SU_TIMEOUT}s"
+    # ── Strategy 3: Try to find and use Magisk Manager app ──
+    echo "SU: Looking for Magisk Manager app..."
+    # Magisk Manager may have a randomized package name, search for its activity
+    MGISK_PKG=""
+    for PKG in $(adb shell "pm list packages -3 2>/dev/null" | sed 's/package://g' | tr -d '\r'); do
+        # Check if this package has Magisk's main activity class
+        PKG_INFO=$(adb shell "dumpsys package ${PKG} 2>/dev/null | grep -i 'com.topjohnwu.magisk.ui.MainActivity'" 2>/dev/null | tr -d '\r')
+        if [ -n "${PKG_INFO}" ]; then
+            MGISK_PKG="${PKG}"
             break
         fi
     done
-    echo "SU: Boot completed after ${SU_WAIT}s"
-    sleep 5
 
-    # Test su again
-    if adb shell "su -c 'id'" 2>/dev/null | grep -q "uid=0"; then
-        echo "SU: Root access RESTORED successfully!"
-        rm -f "${SU_FIX_FLAG}"
-        return 0
+    if [ -n "${MGISK_PKG}" ]; then
+        echo "SU: Found Magisk Manager: ${MGISK_PKG}"
+        echo "SU: Note — Magisk Manager can manage modules but module changes require a reboot"
     else
-        echo "SU: WARNING — root access still not available after recovery fix"
-        rm -f "${SU_FIX_FLAG}"
-        return 1
+        echo "SU: Magisk Manager not found (may be uninstalled or hidden)"
     fi
+
+    # ── Strategy 4: Check magiskd process and mount state ──
+    echo "SU: Diagnostic info:"
+    echo "SU: magiskd process: $(adb shell 'ps -A 2>/dev/null | grep magiskd' 2>/dev/null | tr -d '\r')"
+    echo "SU: magisk mounts: $(adb shell 'mount 2>/dev/null | grep magisk | head -5' 2>/dev/null | tr -d '\r')"
+    echo "SU: verifiedbootstate: $(adb shell 'getprop ro.boot.verifiedbootstate' 2>/dev/null | tr -d '\r')"
+    echo "SU: Module disable files: $(adb shell 'ls /data/adb/modules/*/disable 2>/dev/null || echo none-visible' 2>/dev/null | tr -d '\r')"
+
+    echo ""
+    echo "SU: ════════════════════════════════════════════════"
+    echo "SU: ROOT ACCESS NOT AVAILABLE"
+    echo "SU: The su binary is missing. This typically means the zygisksu"
+    echo "SU: Magisk module is disabled. To fix:"
+    echo "SU:   1. Open Magisk Manager on the phone"
+    echo "SU:   2. Go to Modules tab"
+    echo "SU:   3. Enable the 'zygisksu' module"
+    echo "SU:   4. Reboot the phone"
+    echo "SU: Or via MQTT: publish to vw/cmd/adb_shell with 'reboot recovery'"
+    echo "SU: then manually fix in recovery mode."
+    echo "SU: Continuing startup without root — Frida will try direct start."
+    echo "SU: ════════════════════════════════════════════════"
+    return 1
 }
 
 # ── Synchronous PIF install (runs BEFORE frida-server) ──
@@ -998,14 +960,35 @@ ensure_phone_ready() {
     echo "USB bus contents: $(ls /dev/bus/usb/002/ 2>/dev/null || echo 'no bus 002')"
     USB_WAIT=0
     USB_TIMEOUT=120
+    USB_UNAUTH_WARNED=0
     while ! adb devices 2>/dev/null | grep -q "device$"; do
+        # Check if phone is present but unauthorized
+        if adb devices 2>/dev/null | grep -q "unauthorized"; then
+            if [ "${USB_UNAUTH_WARNED}" -eq 0 ]; then
+                USB_UNAUTH_WARNED=1
+                echo ""
+                echo "══════════════════════════════════════════════════"
+                echo "  PHONE DETECTED BUT ADB UNAUTHORIZED"
+                echo "  Please approve the USB debugging dialog on the"
+                echo "  phone screen. Check 'Always allow from this"
+                echo "  computer' to prevent this in the future."
+                echo "══════════════════════════════════════════════════"
+                echo ""
+                echo "ADB DIAG: devices=$(adb devices 2>&1 | tr '\n' ' ')"
+            fi
+        fi
         sleep 5
         USB_WAIT=$((USB_WAIT + 5))
         if [ "$((USB_WAIT % 30))" -eq 0 ]; then
             echo "ADB wait ${USB_WAIT}s: $(adb devices 2>&1 | tail -1)"
         fi
         if [ "${USB_WAIT}" -ge "${USB_TIMEOUT}" ]; then
-            echo "WARNING: No USB device after ${USB_TIMEOUT}s — starting relay without phone"
+            if [ "${USB_UNAUTH_WARNED}" -eq 1 ]; then
+                echo "WARNING: Phone still unauthorized after ${USB_TIMEOUT}s — starting relay without phone"
+                echo "NOTE: Approve ADB on phone, then restart this addon to reconnect"
+            else
+                echo "WARNING: No USB device after ${USB_TIMEOUT}s — starting relay without phone"
+            fi
             echo "Final ADB state: $(adb devices 2>&1)"
             return 1
         fi
@@ -1015,10 +998,15 @@ ensure_phone_ready() {
 
     # Persist ADB key on phone to prevent future "unauthorized" state
     if [ -f "${DATA_ANDROID}/adbkey.pub" ]; then
-        adb push "${DATA_ANDROID}/adbkey.pub" /data/local/tmp/adbkey.pub 2>/dev/null && \
-        adb shell "su -c 'cat /data/local/tmp/adbkey.pub >> /data/misc/adb/adb_keys && sort -u -o /data/misc/adb/adb_keys /data/misc/adb/adb_keys && chmod 640 /data/misc/adb/adb_keys && chown system:shell /data/misc/adb/adb_keys'" 2>/dev/null && \
-        echo "ADB key persisted on phone (will survive reboots)" || \
-        echo "ADB key persist failed (non-fatal)"
+        adb push "${DATA_ANDROID}/adbkey.pub" /data/local/tmp/adbkey.pub 2>/dev/null
+        # Try with su first, fall back to direct append (may work if shell has write access)
+        if adb shell "su -c 'cat /data/local/tmp/adbkey.pub >> /data/misc/adb/adb_keys && sort -u -o /data/misc/adb/adb_keys /data/misc/adb/adb_keys && chmod 640 /data/misc/adb/adb_keys && chown system:shell /data/misc/adb/adb_keys'" 2>/dev/null; then
+            echo "ADB key persisted on phone via su (will survive reboots)"
+        elif adb shell "cat /data/local/tmp/adbkey.pub >> /data/misc/adb/adb_keys" 2>/dev/null; then
+            echo "ADB key persisted on phone via direct append (will survive reboots)"
+        else
+            echo "ADB key persist failed (non-fatal — key accepted for this session only)"
+        fi
     fi
 
     # ── Ensure su/root access is available ──
