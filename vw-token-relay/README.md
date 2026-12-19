@@ -6,7 +6,7 @@ Captures Play Integrity tokens and OAuth credentials from the VW myVW app via Fr
 
 VW's North American API requires every request to carry a Play Integrity–attested token. This is already enforced in the US and is expected to roll out to Canada. The official myVW app passes Google's device attestation check; a headless Python connector cannot. This add-on bridges the gap: a rooted Android phone runs the real myVW app, Frida hooks intercept the attested tokens in real-time, and MQTT delivers them to CarConnectivity or Home Assistant automations. Without this (or a similar relay), the [VW NA connector](https://github.com/zackcornelius/CarConnectivity-connector-volkswagen-na) cannot authenticate.
 
-**Note:** Tested on the Canadian endpoint. As of October 2026, the phone achieves **MEETS_STRONG_INTEGRITY** — the highest Play Integrity level — on a Moto G15 Power running LineageOS 23.2 (Android 16) with Magisk 30.7, using the device's own fingerprint (no keybox needed). This should satisfy both the Canadian and US endpoints. See [Play Integrity Result](#play-integrity-result) below.
+**Note:** Tested on the Canadian endpoint. As of December 2026, the phone achieves **MEETS_DEVICE_INTEGRITY** on a Moto G15 Power running **stock Motorola Android 15** (build VVTA35.51-153) with Magisk 31.0 and PIF, using the device's own fingerprint and TEE attestation keys (no keybox needed). DEVICE-level integrity is sufficient for VW authentication on both the Canadian and US endpoints. See [Play Integrity Result](#play-integrity-result) below.
 
 ## Architecture
 
@@ -19,9 +19,9 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
 ## Requirements
 
 - Rooted Android phone with:
+  - Stock manufacturer firmware (custom ROMs like LineageOS cause vbmeta hash mismatches that prevent DEVICE-level Play Integrity — see [Play Integrity Result](#play-integrity-result))
   - Magisk (28.1+) with Zygisk enabled in settings
-  - Shamiko module (hides root from Google Play Services and the VW app)
-  - Play Integrity Fix (PIF) module — configured with the device's own fingerprint (extracted before rooting)
+  - Play Integrity Fix (PIF) module — configured with the device's own fingerprint (no keybox needed)
   - myVW app installed and logged in
   - USB debugging enabled
   - Frida server running (`frida-server-17.22.2-android-arm64` recommended — must match your `frida-tools` version)
@@ -127,40 +127,39 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 
 ## Phone Setup Guide
 
-1. **Unlock bootloader** — `fastboot oem unlock` (Qualcomm/standard). For MediaTek devices (e.g., Moto G15 Power), use [kaeru](https://github.com/R0rt1z2/kaeru) instead — see the [XDA kaeru thread](https://xdaforums.com/t/kaeru-arbitrary-code-execution-on-mediatek-bootloaders.4729227/). After bootloader unlock, flash a custom ROM like LineageOS for best results.
-2. **Root with Magisk** — patch the boot image with Magisk and flash via fastboot. On Android 13+ devices, patch `init_boot.img` (not `boot.img` — boot contains only the kernel, init_boot has the ramdisk). On older devices, patch `boot.img`.
-3. **Enable Zygisk** — Magisk → Settings → Enable Zygisk (built-in to Magisk 28.1+)
-4. **Install Shamiko** — Magisk → Modules → Install Shamiko. Hides root from Google Play Services and the VW app via DenyList.
-5. **Install PIF module** — Magisk → Modules → Install Play Integrity Fix. Configure it with the device's own fingerprint (extracted from stock firmware before rooting)
-6. **Configure DenyList** — Magisk Settings → Enable DenyList. Add `com.google.android.gms` and the VW app.
-7. **Install Frida server** — download `frida-server-17.22.2-android-arm64` (or `-arm` for 32-bit) from [Frida releases](https://github.com/frida/frida/releases). Push to `/data/local/tmp/frida-server`, chmod +x. The add-on starts it automatically via ADB.
+1. **Unlock bootloader** — `fastboot oem unlock` (Qualcomm/standard). For MediaTek devices (e.g., Moto G15 Power), use [kaeru](https://github.com/R0rt1z2/kaeru) instead — see the [XDA kaeru thread](https://xdaforums.com/t/kaeru-arbitrary-code-execution-on-mediatek-bootloaders.4729227/).
+2. **Keep stock firmware** — Do **not** flash a custom ROM. Stock manufacturer firmware is required for DEVICE-level Play Integrity. Custom ROMs (LineageOS, etc.) cause vbmeta hash mismatches — the TEE's RKP CSR contains a non-certified `vbmeta_digest`, so Google marks the attestation keys as `NOT_APPROVED`, which limits PI to BASIC. Stock firmware's vbmeta hash matches the certified build, so Google issues `APPROVED` RKP keys natively. If you've already flashed a custom ROM, flash back to stock (skip `lk.img` if using kaeru to preserve bootloader unlock).
+3. **Root with Magisk** — patch `init_boot.img` with Magisk and flash via fastboot. On Android 13+ devices, patch `init_boot.img` (not `boot.img` — boot contains only the kernel, init_boot has the ramdisk). On older devices, patch `boot.img`. **Important:** Flash to the active slot (e.g., `fastboot flash init_boot_a` if booting from slot A).
+4. **Enable Zygisk** — Magisk → Settings → Enable Zygisk (built-in to Magisk 28.1+)
+5. **Install PIF module** — Install [Play Integrity Fix](https://github.com/KOWX712/PlayIntegrityFix) (PIF inject-s). Configure `/data/adb/pif.prop` with the device's own fingerprint — the same build you're running. No keybox, no Tricky Store, no Shamiko needed.
+6. **Install Frida server** — download `frida-server-17.22.2-android-arm64` (or `-arm` for 32-bit) from [Frida releases](https://github.com/frida/frida/releases). Push to `/data/local/tmp/frida-server`, chmod +x. The add-on starts it automatically via ADB.
+7. **Install myVW** — sideload APK, log in, grant all permissions
+8. **Enable USB debugging** — Developer Options → USB Debugging
+9. **Keep screen on** — `adb shell settings put global stay_on_while_plugged_in 3`
+10. **Verify PI** — VW login success is the best test. If needed, verify with SPIC (`com.henrikherzig.playintegritychecker`) — must show `MEETS_DEVICE_INTEGRITY`. BASIC alone is not sufficient — VW requires DEVICE. With stock firmware and PIF using the device's own fingerprint, DEVICE integrity is achieved using the phone's genuine TEE attestation keys — no external keybox needed. If PI drops to BASIC, remove and re-add the Google account on the phone (stale credentials cause Finsky to fall back to basic-only mode).
 
-> **Android 16 note:** Frida 17+ decoupled the Java bridge from core — the agent uses `frida-compile` to bundle `frida-java-bridge` as an ESM import. Native SSL hooks (`Interceptor.attach` on BoringSSL) are used instead of Java-level `.implementation` hooks to avoid ART GC crashes (SIGSEGV in `CodeInfo::DecodeGcMasksOnly`). This is handled automatically by the add-on.
-8. **Install myVW** — sideload APK, log in, grant all permissions
-9. **Enable USB debugging** — Developer Options → USB Debugging
-10. **Keep screen on** — `adb shell settings put global stay_on_while_plugged_in 3`
-11. **Verify PI** — test with SPIC (`com.henrikherzig.playintegritychecker`); must show `MEETS_DEVICE_INTEGRITY` or higher. BASIC alone may not be sufficient — VW US requires DEVICE, and VW Canada may enforce it as well. With the device's own fingerprint, MEETS_STRONG_INTEGRITY is achievable — no keybox needed. If PI drops to BASIC after a while, remove and re-add the Google account on the phone (stale credentials cause Finsky to fall back to basic-only mode).
+> **Why stock firmware?** The phone's TEE (Trustzone) computes a `vbmeta_digest` hash and includes it in the RKP certificate signing request. Google's RKP server checks this hash against known-good certified builds. A custom ROM's partitions produce a different hash, so Google marks the keys `NOT_APPROVED` → BASIC PI only. Stock firmware's hash matches → `APPROVED` keys → DEVICE PI. This is the phone's own genuine attestation — nothing external that can be revoked.
 
 ## Reference Setup (known-good)
 
 | Component | Version / Detail |
 |-----------|-----------------|
-| Phone | Motorola Moto G15 Power (`lamu`, MediaTek, arm64) |
-| OS | LineageOS 23.2 (Android 16, SDK 36) |
-| Root | Magisk v30.7 |
+| Phone | Motorola Moto G15 Power (`lamu`, XT2521-5, MediaTek Helio G37, arm64) |
+| OS | Stock Motorola Android 15 (build VVTA35.51-153) |
+| Root | Magisk v31.0 |
 | Zygisk | Magisk's built-in Zygisk (enabled in settings) |
-| Hide root | Shamiko (hides root from GMS and VW app) |
-| PIF module | Play Integrity Fix — device's own fingerprint (extracted from stock before rooting) |
+| PIF module | Play Integrity Fix v4.10 (inject-s) — device's own fingerprint, no keybox |
 | Frida server | 17.22.2-android-arm64 |
-| Frida agent | v3.1 — native SSL hooks via `Interceptor.attach` (GC-safe on Android 16) |
+| Frida agent | v3.1 — native SSL hooks via `Interceptor.attach` (GC-safe) |
 | myVW package | `com.vw.carnet.releaseca` (Canada) |
-| PI verdict | **MEETS_STRONG_INTEGRITY** |
+| PI verdict | **MEETS_DEVICE_INTEGRITY** (sufficient for VW) |
+| Bootloader | Unlocked via [kaeru](https://github.com/R0rt1z2/kaeru) v2.0.0 (spoofs locked state) |
 | HA host | Home Assistant OS on HP mini PC (x86, USB connection to phone) |
 | MQTT broker | Mosquitto (HA add-on) |
 
 ### Previous Setup
 
-The relay was originally developed on a Moto G Pure (XT2163-4, `ellis`, armeabi-v7a, Android 12) with Frida 16.5.9. That device was bricked during bootloader experiments. The current Moto G15 Power uses a MediaTek SoC — bootloader unlock was achieved using [kaeru](https://github.com/R0rt1z2/kaeru) (an ARMv7 payload for MediaTek LK bootloaders). See the [XDA thread](https://xdaforums.com/t/kaeru-arbitrary-code-execution-on-mediatek-bootloaders.4729227/) for guides on MTK bootloader unlocking.
+The relay was originally developed on a Moto G Pure (XT2163-4, `ellis`, armeabi-v7a, Android 12) with Frida 16.5.9. That device was bricked during bootloader experiments. The current Moto G15 Power uses a MediaTek SoC — bootloader unlock was achieved using [kaeru](https://github.com/R0rt1z2/kaeru) v2.0.0 (an ARMv7 payload for MediaTek LK bootloaders). The phone was initially set up with LineageOS 23.2 (Android 16), but custom ROM partitions caused vbmeta hash mismatches that limited PI to BASIC. Switching to stock Motorola firmware (VVTA35.51-153) while keeping kaeru for bootloader unlock resolved this — the phone's genuine TEE attestation keys now pass DEVICE-level PI natively.
 
 ## Tested Vehicles
 
@@ -171,15 +170,28 @@ The relay was originally developed on a Moto G Pure (XT2163-4, `ellis`, armeabi-
 
 ## Play Integrity Result
 
-![SPIC showing MEETS_STRONG_INTEGRITY](https://raw.githubusercontent.com/danielsza/ha-vw-token-relay/main/docs/spic-strong-integrity.png)
+**MEETS_DEVICE_INTEGRITY** achieved on a rooted Moto G15 Power running stock Motorola Android 15, using the phone's own genuine TEE attestation keys. No keybox needed.
 
-**MEETS_STRONG_INTEGRITY** achieved on a rooted Moto G15 Power (LineageOS 23.2 / Android 16) with no keybox. Key factors:
+### Why DEVICE (not STRONG)?
 
-1. **Device's own fingerprint** — extracted from the phone's stock firmware before rooting. No autopif rotation, no Canary fingerprint — the real device fingerprint passes PI natively.
-2. **No keybox needed** — neither hardware nor software keybox is required. Tricky Store is not used.
-3. **Fresh Google account credentials** — stale Google credentials cause Finsky to throw `IntegrityException` and fall back to basic-only mode. If PI drops to BASIC, remove the Google account and re-add it.
-4. **Shamiko + PIF (Magisk's built-in Zygisk)** — Shamiko hides root from Google Play Services and the VW app. No Tricky Store needed. DenyList enabled with `com.google.android.gms` and the VW app added.
-5. **MTK bootloader unlock via kaeru** — required for Moto G15 Power (MediaTek SoC). See [kaeru on GitHub](https://github.com/R0rt1z2/kaeru).
+DEVICE-level integrity is **sufficient for VW authentication** — VW's servers accept both DEVICE and STRONG. The difference is academic for this use case.
+
+### Key factors
+
+1. **Stock firmware** — the single most important factor. The phone's TEE computes a `vbmeta_digest` from the actual vbmeta partition and includes it in the RKP certificate signing request. Google's RKP server checks this hash against certified builds. Stock firmware produces a matching hash → Google issues `APPROVED` attestation keys → DEVICE PI. Custom ROMs (LineageOS, etc.) produce a non-certified hash → `NOT_APPROVED` keys → BASIC PI only.
+2. **Device's own fingerprint via PIF** — PIF is configured with the same build fingerprint the phone is running (e.g., `motorola/lamu_g/lamu:15/VVTA35.51-153/...`). No autopif rotation, no borrowed Pixel fingerprint — the real device fingerprint.
+3. **No keybox, no Tricky Store, no Shamiko** — the phone uses its own genuine Trustonic TEE attestation keys. Nothing external that can be revoked. Shamiko is not needed on stock firmware.
+4. **Fresh Google account credentials** — stale Google credentials cause Finsky to throw `IntegrityException` and fall back to basic-only mode. If PI drops to BASIC, remove the Google account and re-add it.
+5. **kaeru bootloader unlock** — required for Moto G15 Power (MediaTek SoC). kaeru's `bldr_spoof` makes the bootloader report as locked to the TEE. See [kaeru on GitHub](https://github.com/R0rt1z2/kaeru).
+
+### The vbmeta problem with custom ROMs
+
+This was the root cause of months of debugging. On Android, the TEE internally computes a SHA-256 hash of the vbmeta partition (`vbmeta_digest`) and embeds it in the RKP (Remote Key Provisioning) certificate signing request. Google's RKP server compares this digest against known-good certified builds:
+
+- **Stock firmware** → vbmeta hash matches Motorola's certified build → `APPROVED` RKP keys → DEVICE PI
+- **Custom ROM** → vbmeta hash doesn't match any certified build → `NOT_APPROVED` RKP keys → BASIC PI only
+
+No amount of property spoofing, fingerprint manipulation, or module stacking can fix this — the hash is computed by the TEE from the actual partition contents, below the OS level. The only fix is to run stock firmware so the hash matches.
 
 ## Region Notes
 
