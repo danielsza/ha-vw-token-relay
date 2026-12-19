@@ -945,7 +945,7 @@ class VWTokenRelay:
                     "modules": "ls /data/adb/modules/",
                     "module_versions": "for m in /data/adb/modules/*/; do echo \"$(basename $m): $(cat ${m}module.prop 2>/dev/null | grep -E '^version=' | head -1)\"; done",
                     "pif_json": "cat /data/adb/pif.json 2>/dev/null || cat /data/adb/modules/playintegrityfix/pif.json 2>/dev/null || cat /data/adb/modules/playintegrityfix/custom.pif.json 2>/dev/null || echo NOT_FOUND",
-                    "pif_prop": "cat /data/adb/modules/playintegrityfix/pif.prop 2>/dev/null || cat /data/adb/modules/playintegrityfix/custom.pif.prop 2>/dev/null || echo NOT_FOUND",
+                    "pif_prop": "cat /data/adb/pif.prop 2>/dev/null || cat /data/adb/modules/playintegrityfix/pif.prop 2>/dev/null || cat /data/adb/modules/playintegrityfix/custom.pif.prop 2>/dev/null || echo NOT_FOUND",
                     "autopif_config": "ls -la /data/adb/modules/playintegrityfix/autopif* 2>/dev/null; cat /data/adb/modules/playintegrityfix/migrate.sh 2>/dev/null | head -5; ls /data/adb/modules/playintegrityfix/ 2>/dev/null",
                     "tricky_store_target": "cat /data/adb/tricky_store/target.txt 2>/dev/null || echo NOT_FOUND",
                     "tricky_store_security_patch": "cat /data/adb/tricky_store/security_patch.txt 2>/dev/null || echo NOT_FOUND",
@@ -1032,7 +1032,8 @@ class VWTokenRelay:
                     elif len(id_parts) >= 2:
                         build_id = id_parts[1]
 
-                    pif_path = "/data/adb/modules/playintegrityfix/pif.prop"
+                    # PIF inject-s uses /data/adb/pif.prop as primary config
+                    pif_path = "/data/adb/pif.prop"
 
                     # Remove any pif.json that might override pif.prop
                     subprocess.run(["adb", "shell", "su", "-c",
@@ -9023,8 +9024,10 @@ img{{max-width:100%;height:auto}}</style></head>
         """
         try:
             # Read the active PIF config (custom.pif.prop takes precedence)
+            # /data/adb/pif.prop is the primary location for PIF inject-s
             pif_values = {}
             for pif_path in [
+                "/data/adb/pif.prop",
                 "/data/adb/tricky_store/custom.pif.prop",
                 "/data/adb/modules/tricky_store/custom.pif.prop",
                 "/data/adb/tricky_store/pif.prop",
