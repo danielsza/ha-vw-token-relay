@@ -6,7 +6,7 @@ Captures Play Integrity tokens and OAuth credentials from the VW myVW app via Fr
 
 VW's North American API requires every request to carry a Play Integrity–attested token. This is already enforced in the US and is expected to roll out to Canada. The official myVW app passes Google's device attestation check; a headless Python connector cannot. This add-on bridges the gap: a rooted Android phone runs the real myVW app, Frida hooks intercept the attested tokens in real-time, and MQTT delivers them to CarConnectivity or Home Assistant automations. Without this (or a similar relay), the [VW NA connector](https://github.com/zackcornelius/CarConnectivity-connector-volkswagen-na) cannot authenticate.
 
-**Note:** Tested on the Canadian endpoint. As of December 2026, the phone achieves **MEETS_DEVICE_INTEGRITY** on a Moto G15 Power running **stock Motorola Android 15** (build VVTA35.51-153) with Magisk 31.0 and PIF, using the device's own fingerprint and TEE attestation keys (no keybox needed). DEVICE-level integrity is sufficient for VW authentication on both the Canadian and US endpoints. See [Play Integrity Result](#play-integrity-result) below.
+**Note:** Tested on the Canadian endpoint. As of December 2026, the phone achieves **MEETS_STRONG_INTEGRITY** on a Moto G15 Power running **stock Motorola Android 15** (build VVTA35.51-153) with Magisk 31.0 and PIF, using the device's own fingerprint and TEE attestation keys (no keybox needed). See [Play Integrity Result](#play-integrity-result) below.
 
 ## Architecture
 
@@ -19,7 +19,7 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
 ## Requirements
 
 - Rooted Android phone with:
-  - Stock manufacturer firmware (custom ROMs like LineageOS cause vbmeta hash mismatches that prevent DEVICE-level Play Integrity — see [Play Integrity Result](#play-integrity-result))
+  - Stock manufacturer firmware (custom ROMs like LineageOS cause vbmeta hash mismatches that prevent full Play Integrity — see [Play Integrity Result](#play-integrity-result))
   - Magisk (28.1+) with Zygisk enabled in settings
   - Play Integrity Fix (PIF) module — configured with the device's own fingerprint (no keybox needed)
   - myVW app installed and logged in
@@ -136,9 +136,9 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 7. **Install myVW** — sideload APK, log in, grant all permissions
 8. **Enable USB debugging** — Developer Options → USB Debugging
 9. **Keep screen on** — `adb shell settings put global stay_on_while_plugged_in 3`
-10. **Verify PI** — VW login success is the best test. If needed, verify with SPIC (`com.henrikherzig.playintegritychecker`) — must show `MEETS_DEVICE_INTEGRITY`. BASIC alone is not sufficient — VW requires DEVICE. With stock firmware and PIF using the device's own fingerprint, DEVICE integrity is achieved using the phone's genuine TEE attestation keys — no external keybox needed. If PI drops to BASIC, remove and re-add the Google account on the phone (stale credentials cause Finsky to fall back to basic-only mode).
+10. **Verify PI** — VW login success is the best test. If needed, verify with SPIC (`com.henrikherzig.playintegritychecker`) — must show `MEETS_DEVICE_INTEGRITY` or higher. BASIC alone is not sufficient — VW requires at least DEVICE. With stock firmware and PIF using the device's own fingerprint, **MEETS_STRONG_INTEGRITY** is achieved using the phone's genuine TEE attestation keys — no external keybox needed. If PI drops to BASIC, remove and re-add the Google account on the phone (stale credentials cause Finsky to fall back to basic-only mode).
 
-> **Why stock firmware?** The phone's TEE (Trustzone) computes a `vbmeta_digest` hash and includes it in the RKP certificate signing request. Google's RKP server checks this hash against known-good certified builds. A custom ROM's partitions produce a different hash, so Google marks the keys `NOT_APPROVED` → BASIC PI only. Stock firmware's hash matches → `APPROVED` keys → DEVICE PI. This is the phone's own genuine attestation — nothing external that can be revoked.
+> **Why stock firmware?** The phone's TEE (Trustzone) computes a `vbmeta_digest` hash and includes it in the RKP certificate signing request. Google's RKP server checks this hash against known-good certified builds. A custom ROM's partitions produce a different hash, so Google marks the keys `NOT_APPROVED` → BASIC PI only. Stock firmware's hash matches → `APPROVED` keys → STRONG PI. This is the phone's own genuine attestation — nothing external that can be revoked.
 
 ## Reference Setup (known-good)
 
@@ -152,14 +152,14 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 | Frida server | 17.22.2-android-arm64 |
 | Frida agent | v3.1 — native SSL hooks via `Interceptor.attach` (GC-safe) |
 | myVW package | `com.vw.carnet.releaseca` (Canada) |
-| PI verdict | **MEETS_DEVICE_INTEGRITY** (sufficient for VW) |
+| PI verdict | **MEETS_STRONG_INTEGRITY** |
 | Bootloader | Unlocked via [kaeru](https://github.com/R0rt1z2/kaeru) v2.0.0 (spoofs locked state) |
 | HA host | Home Assistant OS on HP mini PC (x86, USB connection to phone) |
 | MQTT broker | Mosquitto (HA add-on) |
 
 ### Previous Setup
 
-The relay was originally developed on a Moto G Pure (XT2163-4, `ellis`, armeabi-v7a, Android 12) with Frida 16.5.9. That device was bricked during bootloader experiments. The current Moto G15 Power uses a MediaTek SoC — bootloader unlock was achieved using [kaeru](https://github.com/R0rt1z2/kaeru) v2.0.0 (an ARMv7 payload for MediaTek LK bootloaders). The phone was initially set up with LineageOS 23.2 (Android 16), but custom ROM partitions caused vbmeta hash mismatches that limited PI to BASIC. Switching to stock Motorola firmware (VVTA35.51-153) while keeping kaeru for bootloader unlock resolved this — the phone's genuine TEE attestation keys now pass DEVICE-level PI natively.
+The relay was originally developed on a Moto G Pure (XT2163-4, `ellis`, armeabi-v7a, Android 12) with Frida 16.5.9. That device was bricked during bootloader experiments. The current Moto G15 Power uses a MediaTek SoC — bootloader unlock was achieved using [kaeru](https://github.com/R0rt1z2/kaeru) v2.0.0 (an ARMv7 payload for MediaTek LK bootloaders). The phone was initially set up with LineageOS 23.2 (Android 16), but custom ROM partitions caused vbmeta hash mismatches that limited PI to BASIC. Switching to stock Motorola firmware (VVTA35.51-153) while keeping kaeru for bootloader unlock resolved this — the phone's genuine TEE attestation keys now pass STRONG-level PI natively.
 
 ## Tested Vehicles
 
@@ -170,15 +170,11 @@ The relay was originally developed on a Moto G Pure (XT2163-4, `ellis`, armeabi-
 
 ## Play Integrity Result
 
-**MEETS_DEVICE_INTEGRITY** achieved on a rooted Moto G15 Power running stock Motorola Android 15, using the phone's own genuine TEE attestation keys. No keybox needed.
-
-### Why DEVICE (not STRONG)?
-
-DEVICE-level integrity is **sufficient for VW authentication** — VW's servers accept both DEVICE and STRONG. The difference is academic for this use case.
+**MEETS_STRONG_INTEGRITY** achieved on a rooted Moto G15 Power running stock Motorola Android 15, using the phone's own genuine TEE attestation keys. No keybox needed.
 
 ### Key factors
 
-1. **Stock firmware** — the single most important factor. The phone's TEE computes a `vbmeta_digest` from the actual vbmeta partition and includes it in the RKP certificate signing request. Google's RKP server checks this hash against certified builds. Stock firmware produces a matching hash → Google issues `APPROVED` attestation keys → DEVICE PI. Custom ROMs (LineageOS, etc.) produce a non-certified hash → `NOT_APPROVED` keys → BASIC PI only.
+1. **Stock firmware** — the single most important factor. The phone's TEE computes a `vbmeta_digest` from the actual vbmeta partition and includes it in the RKP certificate signing request. Google's RKP server checks this hash against certified builds. Stock firmware produces a matching hash → Google issues `APPROVED` attestation keys → STRONG PI. Custom ROMs (LineageOS, etc.) produce a non-certified hash → `NOT_APPROVED` keys → BASIC PI only.
 2. **Device's own fingerprint via PIF** — PIF is configured with the same build fingerprint the phone is running (e.g., `motorola/lamu_g/lamu:15/VVTA35.51-153/...`). No autopif rotation, no borrowed Pixel fingerprint — the real device fingerprint.
 3. **No keybox, no Tricky Store, no Shamiko** — the phone uses its own genuine Trustonic TEE attestation keys. Nothing external that can be revoked. Shamiko is not needed on stock firmware.
 4. **Fresh Google account credentials** — stale Google credentials cause Finsky to throw `IntegrityException` and fall back to basic-only mode. If PI drops to BASIC, remove the Google account and re-add it.
@@ -188,7 +184,7 @@ DEVICE-level integrity is **sufficient for VW authentication** — VW's servers 
 
 This was the root cause of months of debugging. On Android, the TEE internally computes a SHA-256 hash of the vbmeta partition (`vbmeta_digest`) and embeds it in the RKP (Remote Key Provisioning) certificate signing request. Google's RKP server compares this digest against known-good certified builds:
 
-- **Stock firmware** → vbmeta hash matches Motorola's certified build → `APPROVED` RKP keys → DEVICE PI
+- **Stock firmware** → vbmeta hash matches Motorola's certified build → `APPROVED` RKP keys → STRONG PI
 - **Custom ROM** → vbmeta hash doesn't match any certified build → `NOT_APPROVED` RKP keys → BASIC PI only
 
 No amount of property spoofing, fingerprint manipulation, or module stacking can fix this — the hash is computed by the TEE from the actual partition contents, below the OS level. The only fix is to run stock firmware so the hash matches.
