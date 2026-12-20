@@ -785,6 +785,7 @@ print('Saved /data/stock_boot.img',flush=True)
 }
 
 # ── Fix missing su binary via recovery mode ──
+# When Magisk's su binary is not available (e.g. zygisksu module disabled),
 # Checks if su/root access is available and tries non-disruptive fixes.
 # DOES NOT reboot the phone — reboots cause ADB authorization loss on this
 # device and the LineageOS recovery doesn't expose ADB shell anyway.

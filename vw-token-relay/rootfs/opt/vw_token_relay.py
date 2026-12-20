@@ -76,7 +76,11 @@ _log_level = os.environ.get("LOG_LEVEL", "info").upper()
 if _log_level in ("DEBUG", "INFO", "WARNING", "ERROR"):
     logging.getLogger().setLevel(getattr(logging, _log_level))
 
-# Headers the VW API expects on every request.
+# Default headers the VW API expects on every request.
+# These are LAST-RESORT fallbacks — the relay dynamically reads the actual
+# device values from the phone via ADB at startup (_populate_device_headers),
+# and the Frida agent captures live headers from the VW app's HTTP requests
+# (captureAppHeaders in agent.js v3.4).  Priority: Frida > ADB > these.
 # NOTE: x-user-country/x-user-locale must match the region of the tokens —
 # sending CA headers with US tokens (or vice versa) gets market-gating 403s
 # from the middleware, which the keepalive misreads as a PI failure.
@@ -256,6 +260,40 @@ _waitForJava(function () {
     // Smaller peek for API responses (32KB) — less native memory pressure
     var API_PEEK = JLong.parseLong('32768');
 
+    // ── Dynamic header capture ──
+    // Capture the VW app's own HTTP headers so the relay mirrors them
+    // instead of using hardcoded values.  Sent once after attach and
+    // again whenever a header value changes (e.g. after an app update).
+    var _lastAppHeaders = null;
+    var VW_HEADER_NAMES = [
+        'x-user-agent', 'x-app-uuid', 'x-user-country',
+        'x-app-version', 'x-app-device-model', 'x-app-device-os',
+        'x-user-locale', 'Content-Type', 'User-Agent'
+    ];
+
+    function captureAppHeaders(hdrs) {
+        var captured = {};
+        var count = 0;
+        for (var i = 0; i < hdrs.size(); i++) {
+            var hName = hdrs.name(i);
+            var hLower = hName.toLowerCase();
+            for (var j = 0; j < VW_HEADER_NAMES.length; j++) {
+                if (hLower === VW_HEADER_NAMES[j].toLowerCase()) {
+                    captured[hName] = hdrs.value(i);
+                    count++;
+                    break;
+                }
+            }
+        }
+        if (count === 0) return;
+        // Only send if changed from last capture
+        var sig = JSON.stringify(captured);
+        if (sig !== _lastAppHeaders) {
+            _lastAppHeaders = sig;
+            send({ type: 'app_headers', headers: captured });
+        }
+    }
+
     Bridge.intercept.implementation = function (chain) {
         var resp;
         try {
@@ -266,6 +304,11 @@ _waitForJava(function () {
 
             // ── Capture Authorization headers → fresh access tokens ──
             var hdrs = req.headers();
+
+            // ── Capture app headers from VW API requests ──
+            if (isApiUrl(url)) {
+                captureAppHeaders(hdrs);
+            }
             for (var i = 0; i < hdrs.size(); i++) {
                 if (hdrs.name(i) === 'Authorization') {
                     var val = hdrs.value(i);
@@ -654,6 +697,11 @@ class VWTokenRelay:
 
         # Vehicle data cache — keyed by vehicle ID
         self.vehicle_data = {}  # {vehicle_id: {endpoint: response_dict}}
+
+        # Dynamic VW API headers captured from the actual VW app via Frida.
+        # Overrides the hardcoded VW_API_HEADERS defaults so the relay always
+        # mirrors whatever headers the app sends (e.g. after an app update).
+        self._app_headers = {}   # {header_name: value}
 
         # Cached pairing data (from Frida traffic capture)
         self._cached_pairings = {
@@ -1791,6 +1839,86 @@ img{{max-width:100%;height:auto}}</style></head>
                     return self.global_token
         return None
 
+    def _populate_device_headers(self):
+        """Read VW app version and device info from phone via ADB.
+
+        Called once after Frida hooks are installed to seed _app_headers
+        with the real device values before the VW app makes any API
+        requests (which would let the Frida hook capture them directly).
+        Only populates fields that haven't already been captured.
+        """
+        try:
+            if not self._adb_check():
+                log.warning("DEVICE_HEADERS: ADB not connected — skipping")
+                return
+
+            updates = {}
+
+            # Read VW app version
+            r = subprocess.run(
+                ["adb", "shell", "dumpsys", "package", VW_PACKAGE],
+                capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    line = line.strip()
+                    if line.startswith("versionName="):
+                        app_ver = line.split("=", 1)[1].strip()
+                        if app_ver:
+                            updates["x-app-version"] = app_ver
+                        break
+
+            # Read device model
+            r = subprocess.run(
+                ["adb", "shell", "getprop", "ro.product.model"],
+                capture_output=True, text=True, timeout=5)
+            model = r.stdout.strip()
+            if model:
+                updates["x-app-device-model"] = model
+
+            # Read Android SDK version
+            r = subprocess.run(
+                ["adb", "shell", "getprop", "ro.build.version.sdk"],
+                capture_output=True, text=True, timeout=5)
+            sdk = r.stdout.strip()
+            if sdk:
+                updates["x-app-device-os"] = sdk
+
+            if updates:
+                with self._lock:
+                    # Only set fields not already captured by Frida
+                    for k, v in updates.items():
+                        if k not in self._app_headers:
+                            self._app_headers[k] = v
+                log.info("DEVICE_HEADERS: Seeded from phone: %s",
+                         json.dumps(updates, indent=None))
+                # Publish to MQTT for visibility
+                if self.mqttc:
+                    with self._lock:
+                        all_hdrs = dict(self._app_headers)
+                    self.mqttc.publish(
+                        f"{MQTT_TOPIC_PREFIX}/app_headers",
+                        json.dumps(all_hdrs), retain=True)
+            else:
+                log.warning("DEVICE_HEADERS: Could not read any device info")
+
+        except Exception as e:
+            log.warning("DEVICE_HEADERS: Error reading device info: %s", e)
+
+    def _get_api_headers(self):
+        """Return VW API headers, preferring live-captured app headers.
+
+        Priority (highest wins):
+          1. Live Frida-captured headers (from VW app's actual HTTP requests)
+          2. ADB-seeded device headers (read once at startup)
+          3. Hardcoded VW_API_HEADERS defaults (last resort)
+        """
+        with self._lock:
+            if self._app_headers:
+                headers = dict(VW_API_HEADERS)
+                headers.update(self._app_headers)
+                return headers
+        return dict(VW_API_HEADERS)
+
     def _api_request(self, method, url, body=None, vid=None, timeout=15, allow_pif_fix=True):
         """Make an API request with auto-retry on auth or server failure.
 
@@ -1861,7 +1989,7 @@ img{{max-width:100%;height:auto}}</style></head>
                         return result
                 return None, {"error": "no_valid_token", "msg": "Token expired — no fresh token after retry"}
 
-            headers = {**VW_API_HEADERS, "Authorization": f"Bearer {token}"}
+            headers = {**self._get_api_headers(), "Authorization": f"Bearer {token}"}
             if self.user_id:
                 headers["x-user-id"] = self.user_id
 
@@ -2449,7 +2577,7 @@ img{{max-width:100%;height:auto}}</style></head>
                          p.get("mobileAppId", "?")[:8])
 
             # Find our phone's pairing (match by mobileAppId from headers)
-            our_app_id = VW_API_HEADERS.get("x-app-uuid", "")
+            our_app_id = self._get_api_headers().get("x-app-uuid", "")
             # Priority 1: active pairing (status 4) for our app
             for p in pairings:
                 if p.get("mobileAppId", "").lower() == our_app_id.lower() and p.get("pairingStatus") == 4:
@@ -2590,7 +2718,7 @@ img{{max-width:100%;height:auto}}</style></head>
         Used for RST flow where we need carnetVehicleToken instead of OAuth token.
         Returns (response_body_str, None) on success, (None, error_dict) on failure.
         """
-        headers = {**VW_API_HEADERS, "Authorization": f"Bearer {bearer_token}"}
+        headers = {**self._get_api_headers(), "Authorization": f"Bearer {bearer_token}"}
         if self.user_id:
             headers["x-user-id"] = self.user_id
 
@@ -9999,6 +10127,37 @@ fi
                 log.warning("FRIDA_DIAG: HTTP/2 binary frames detected — "
                             "ALPN forcing may not cover all connections")
 
+        elif msg_type == "app_headers":
+            # Dynamic header capture — mirrors whatever headers the VW
+            # app actually sends so the relay stays in sync after app
+            # updates and works on any phone model.
+            new_hdrs = payload.get("headers", {})
+            if new_hdrs:
+                with self._lock:
+                    old = dict(self._app_headers)
+                    self._app_headers.update(new_hdrs)
+                # Log changes (first capture or delta)
+                if not old:
+                    log.info("APP_HEADERS: Captured from VW app: %s",
+                             json.dumps(new_hdrs, indent=None))
+                    # Publish to MQTT for visibility in HA
+                    if self.mqttc:
+                        self.mqttc.publish(
+                            f"{MQTT_TOPIC_PREFIX}/app_headers",
+                            json.dumps(new_hdrs), retain=True)
+                else:
+                    changed = {k: v for k, v in new_hdrs.items()
+                               if old.get(k) != v}
+                    if changed:
+                        log.info("APP_HEADERS: Updated: %s",
+                                 json.dumps(changed, indent=None))
+                        if self.mqttc:
+                            with self._lock:
+                                all_hdrs = dict(self._app_headers)
+                            self.mqttc.publish(
+                                f"{MQTT_TOPIC_PREFIX}/app_headers",
+                                json.dumps(all_hdrs), retain=True)
+
         elif msg_type == "full_traffic":
             # Legacy handler — full_traffic capture removed in v1.13.0
             # to fix native crashes. Just log the URL for debugging.
@@ -10206,6 +10365,12 @@ fi
         _time.sleep(5)
         log.info("FRIDA_RUNNING: Hooks installed on running process — app NOT killed")
 
+        # Seed device headers from ADB (before Frida captures live ones)
+        if not self._app_headers:
+            threading.Thread(
+                target=self._populate_device_headers, daemon=True
+            ).start()
+
         return True
 
     def _attach_frida(self):
@@ -10290,6 +10455,12 @@ fi
         # Give the app time to initialize after resume.
         time.sleep(5)
         log.info("Process resumed — hooks should be installing...")
+
+        # ── Seed device headers from ADB (before Frida captures live ones) ──
+        if not self._app_headers:
+            threading.Thread(
+                target=self._populate_device_headers, daemon=True
+            ).start()
 
         # ── Post-attach: scan SharedPreferences for tokens (Part D) ──
         # Give the app a few more seconds to fully initialize before scanning
@@ -11380,7 +11551,7 @@ fi
                 test_token = self._get_valid_token(test_vid)
                 if test_token:
                     test_url = f"{BASE_URL}/rvs/v1/vehicle/{test_vid}"
-                    test_headers = {**VW_API_HEADERS, "Authorization": f"Bearer {test_token}"}
+                    test_headers = {**self._get_api_headers(), "Authorization": f"Bearer {test_token}"}
                     if self.user_id:
                         test_headers["x-user-id"] = self.user_id
                     try:
@@ -11566,7 +11737,7 @@ fi
         threading.Thread(target=_startup_prop_check, daemon=True).start()
 
         log.info("=" * 60)
-        log.info("VW Token Relay v1.60.3 running%s", " (NO FRIDA)" if not frida_ok else "")
+        log.info("VW Token Relay v1.60.6 running%s", " (NO FRIDA)" if not frida_ok else "")
         log.info("  MQTT: %s:%d", self.mqtt_host, self.mqtt_port)
         log.info("  Topics:")
         log.info("    %s/tokens       — current token state (retained)", MQTT_TOPIC_PREFIX)
