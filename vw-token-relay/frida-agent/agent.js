@@ -10,15 +10,17 @@ function findNativeExport(name) {
     return null;
 }
 
-// ── VW Token Relay — Frida Agent v3.2 (Native SSL Hooks + Diagnostics) ──
+// ── VW Token Relay — Frida Agent v3.4 (Native SSL Hooks + Header Capture) ──
 //
-// Changes from v3.1:
-//   - Hook SSL_CTX_set_alpn_protos to force HTTP/1.1 at context level
-//     (fixes h2 negotiation after OkHttp connection pool expires)
-//   - Diagnostic counters for SSL_write/SSL_read call tracking
-//   - rehook() / getStats() RPCs return hook activity data so the Python
-//     keepalive can distinguish "hooks dead" from "no OIDC traffic"
-//   - Periodic stats reporting via send() every 120s
+// Changes from v3.3:
+//   - Restore dynamic VW API header capture via native SSL_write hook
+//     (the Java bridge captureAppHeaders was lost when v3.3 removed
+//     frida-java-bridge; now extracts headers from raw HTTP requests)
+//   - Relay mirrors the actual VW app headers (x-app-version, device
+//     model, etc.) instead of relying on hardcoded defaults
+//
+// v3.3: Java bridge REMOVED — frida-java-bridge crashes with SIGSEGV on
+// Android 16 (art::FindFieldJNI null pointer in ART runtime init).
 //
 // Hooks BoringSSL's SSL_write/SSL_read via Interceptor.attach (native C
 // function patching). Forces HTTP/1.1 by modifying ALPN negotiation at
@@ -28,12 +30,6 @@ function findNativeExport(name) {
 //   Interceptor.attach patches the first instruction of NATIVE functions
 //   (SSL_write, SSL_read, etc.) — no ART method structs touched, no
 //   CodeInfo corruption, no GC crash.
-//
-// v3.3: Java bridge REMOVED — frida-java-bridge crashes with SIGSEGV on
-// Android 16 (art::FindFieldJNI null pointer in ART runtime init).
-// Java-dependent RPC exports (readSharedPrefs, signWithKeystore, etc.)
-// now return stub errors. Core SSL interception is 100% native and
-// unaffected.
 //
 // No .implementation. No Java.registerClass. Pure native interception.
 
@@ -50,6 +46,45 @@ function isApiPath(p) {
         if (p.indexOf(API_PATHS[i]) !== -1) return true;
     }
     return false;
+}
+
+// ── Dynamic header capture (native) ──
+// Mirrors the VW app's actual HTTP headers so the relay uses the
+// same values instead of hardcoded defaults.  Sent once after first
+// API request and again whenever a header value changes.
+var VW_HEADER_NAMES = [
+    'x-user-agent', 'x-app-uuid', 'x-user-country',
+    'x-app-version', 'x-app-device-model', 'x-app-device-os',
+    'x-user-locale', 'user-agent'
+];
+var _lastAppHeaders = null;
+
+function captureAppHeaders(rawHeaders) {
+    // rawHeaders is the header block from the raw HTTP request
+    // (everything between the request line and the body separator)
+    var lines = rawHeaders.split('\r\n');
+    var captured = {};
+    var count = 0;
+    for (var i = 0; i < lines.length; i++) {
+        var colonPos = lines[i].indexOf(': ');
+        if (colonPos === -1) continue;
+        var hName = lines[i].substring(0, colonPos);
+        var hLower = hName.toLowerCase();
+        for (var j = 0; j < VW_HEADER_NAMES.length; j++) {
+            if (hLower === VW_HEADER_NAMES[j]) {
+                captured[hName] = lines[i].substring(colonPos + 2);
+                count++;
+                break;
+            }
+        }
+    }
+    if (count === 0) return;
+    // Only send if changed from last capture
+    var sig = JSON.stringify(captured);
+    if (sig !== _lastAppHeaders) {
+        _lastAppHeaders = sig;
+        send({ type: 'app_headers', headers: captured });
+    }
 }
 
 // ── Connection state per SSL* pointer ──
@@ -241,6 +276,16 @@ function installNativeHooks() {
                 // ── idToken in URL ──
                 if (path.indexOf('idToken=') !== -1) {
                     send({ type: 'id_token_url', url: url });
+                }
+
+                // ── Capture VW app headers for relay mirroring ──
+                if (isApiPath(path)) {
+                    var hdrSection = data.split('\r\n\r\n')[0];
+                    // Skip request line (first line) — headers start after it
+                    var firstCrLf = hdrSection.indexOf('\r\n');
+                    if (firstCrLf !== -1) {
+                        captureAppHeaders(hdrSection.substring(firstCrLf + 2));
+                    }
                 }
 
                 // ── Track OIDC requests for diagnostics ──
@@ -690,7 +735,7 @@ setInterval(function () {
 }, 120000);
 
 // ── Boot ──
-send({ type: 'status', msg: 'Agent v3.3 loaded — Native SSL + CTX ALPN hooks (GC-safe, no Java bridge)' });
+send({ type: 'status', msg: 'Agent v3.4 loaded — Native SSL + CTX ALPN hooks + header capture (GC-safe, no Java bridge)' });
 installNativeHooks();
 
 // ── RPC exports ──
