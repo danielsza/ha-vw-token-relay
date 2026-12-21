@@ -29,7 +29,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261214-v1.59.4-no-java-bridge" > /tmp/.build_marker
+RUN echo "force-rebuild-20261221-v1.60.8-cherry-pick" > /tmp/.build_marker
+
+# Pass add-on version into the image so the relay can log it.
+ARG BUILD_VERSION
+ENV RELAY_VERSION=${BUILD_VERSION}
 
 # Copy relay script and entrypoint
 COPY rootfs /
