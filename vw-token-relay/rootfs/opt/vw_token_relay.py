@@ -9694,50 +9694,14 @@ fi
     VW_DEFAULT_CLIENT_ID = "69eb3c39-d2be-4006-8197-37cc4971e8fe_MYVW_ANDROID"
 
     def _direct_idp_refresh(self):
-        """Call the VW IDP token endpoint directly with refresh_token grant.
-        This bypasses Frida and gets a fresh token set including id_token.
-        Requires: refresh_token and code_verifier (both captured from Frida)."""
-        if not self.refresh_token:
-            log.warning("IDP refresh: no refresh_token available")
-            return False
-        if not self.code_verifier:
-            log.warning("IDP refresh: no code_verifier — need app to do a full login first")
-            return False
-
-        client_id = self.idp_client_id or self.VW_DEFAULT_CLIENT_ID
-        token_url = self.idp_token_url or f"{BASE_URL}/oidc/v1/token"
-        log.info("IDP refresh: calling token endpoint directly (%s, client_id=...%s)",
-                 token_url, client_id[-24:])
-        data = (
-            f"grant_type=refresh_token"
-            f"&client_id={client_id}"
-            f"&code_verifier={self.code_verifier}"
-            f"&refresh_token={self.refresh_token}"
-        )
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "Car-Net/60 CFNetwork/1121.2.2 Darwin/19.3.0",
-            "Accept": "*/*",
-        }
-        req = Request(token_url, data=data.encode(), headers=headers, method="POST")
-        try:
-            with urlopen(req, timeout=15) as resp:
-                body_str = resp.read().decode()
-                log.info("IDP refresh: got response (len=%d)", len(body_str))
-                self._store_tokens_from_response(body_str)
-                if self.id_token:
-                    log.info("IDP refresh: SUCCESS — id_token captured!")
-                    return True
-                else:
-                    log.warning("IDP refresh: response had no id_token")
-                    return False
-        except HTTPError as e:
-            err = e.read().decode("utf-8", errors="replace")[:500]
-            log.error("IDP refresh: HTTP %d — %s", e.code, err)
-            return False
-        except Exception as e:
-            log.error("IDP refresh: %s", e)
-            return False
+        """DISABLED — direct IDP refresh removed to avoid unnecessary 401s
+        hitting VW's auth server.  The relay now relies exclusively on
+        Frida-captured tokens from the VW app's own internal OIDC refresh
+        cycle (~every 30 min).  All callers fall through to wake-app /
+        Frida capture paths when this returns False.
+        """
+        log.debug("IDP refresh: DISABLED — relay uses Frida-captured tokens only")
+        return False
 
     # ── Vehicle data parsing & MQTT publishing ────────────────────
     def _parse_and_publish_vehicle_data(self, url, body_str, method="GET"):
@@ -10648,10 +10612,6 @@ fi
 
             if found_something:
                 log.info("SHAREDPREFS: scan complete — found new tokens!")
-                # Try direct IDP refresh if we now have what we need
-                if self.refresh_token and self.code_verifier:
-                    log.info("SHAREDPREFS: Have refresh_token + code_verifier — attempting direct IDP refresh")
-                    self._direct_idp_refresh()
             else:
                 log.info("SHAREDPREFS: scan complete — no new tokens found in %d files", len(files))
 
@@ -11487,22 +11447,16 @@ fi
                     self._consecutive_api_failures = 0
                     continue
 
-                # ── Step 3.5: try SharedPreferences scan + direct IDP refresh ──
+                # ── Step 3.5: scan SharedPreferences for token material ──
+                # (Direct IDP refresh disabled — relay uses Frida-captured
+                #  tokens only.  SharedPrefs scan still seeds refresh_token /
+                #  code_verifier for the app's own internal refresh path.)
                 if not self.refresh_token or not self.code_verifier:
                     log.info("RECOVERY: Scanning SharedPreferences for tokens...")
                     try:
                         self._scan_shared_prefs_for_tokens()
                     except Exception as e:
                         log.debug("RECOVERY: SharedPreferences scan error: %s", e)
-
-                if self.refresh_token and self.code_verifier:
-                    log.info("RECOVERY: Trying direct IDP refresh before full re-login...")
-                    if self._direct_idp_refresh():
-                        log.info("RECOVERY: Direct IDP refresh succeeded — tokens recovered!")
-                        no_token_count = 0
-                        self._recovery_attempts_since_success = 0
-                        self._consecutive_api_failures = 0
-                        continue
 
                 # ── Step 4: full re-login as last resort ──
                 # Only escalate to auto re-login after 3+ failed recovery
