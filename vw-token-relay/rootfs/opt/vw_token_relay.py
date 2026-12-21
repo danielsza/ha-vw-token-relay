@@ -70,6 +70,10 @@ _REGION = "US" if ".us00." in BASE_URL else "CA"
 VW_USER_COUNTRY = os.environ.get("VW_USER_COUNTRY", _REGION)
 VW_USER_LOCALE = os.environ.get("VW_USER_LOCALE", f"en-{_REGION}")
 VW_APP_VERSION = os.environ.get("VW_APP_VERSION", "2026.6.12-9207")
+# Set from the add-on version at image build time (see Dockerfile).
+RELAY_VERSION = os.environ.get("RELAY_VERSION") or "unknown"
+# Texts only the myVW vehicle dashboard shows (its tab bar has no labels).
+VW_DASHBOARD_TEXTS = ("Vehicle location", "Driving data", "Vehicle information")
 
 # Respect LOG_LEVEL env var from add-on config
 _log_level = os.environ.get("LOG_LEVEL", "info").upper()
@@ -5413,11 +5417,15 @@ img{{max-width:100%;height:auto}}</style></head>
             # ── Main dashboard: ensure Home tab is active ──
             if on_main and xml:
                 log.info("NAV: On MainActivity — checking tab state")
-                # Find bottom nav items by content-desc
-                home_tab = self._find_ui_elements(
-                    xml, content_desc="Home")
-                nav_tab = self._find_ui_elements(
-                    xml, content_desc="Navigation")
+                # Find bottom nav items by content-desc. Other apps (e.g.
+                # Google Home) have a "Home" tab too, so only accept VW's.
+                def _vw_tabs(dump, desc):
+                    return [e for e in self._find_ui_elements(
+                                dump, content_desc=desc)
+                            if e[3].get("package") == VW_PACKAGE]
+
+                home_tab = _vw_tabs(xml, "Home")
+                nav_tab = _vw_tabs(xml, "Navigation")
 
                 # Active tab has clickable="false"
                 home_active = (home_tab and
@@ -5448,21 +5456,45 @@ img{{max-width:100%;height:auto}}</style></head>
                     self._adb_tap(cx, cy, label="NAV-tap-home")
                     time.sleep(3)
                     return True
+                elif any(e[3].get("package") == VW_PACKAGE
+                         and e[3].get("text") in VW_DASHBOARD_TEXTS
+                         for t in VW_DASHBOARD_TEXTS
+                         for e in self._find_ui_elements(xml, text=t)):
+                    # The vehicle dashboard exposes no tab labels, so the
+                    # tab lookup above finds nothing even though this is the
+                    # screen we want. BACK here would close the app.
+                    log.info("NAV: On the vehicle dashboard — good")
+                    return True
                 else:
                     # No bottom nav found — app is likely in a sub-screen
                     # (settings, pairing, full-screen dialog) that blocks
                     # normal dashboard API calls. Press BACK to escape.
                     log.warning("NAV: On MainActivity but no bottom nav found "
                                 "— pressing BACK to escape sub-view")
+                    self._nav_summaries = getattr(self, "_nav_summaries", 0) + 1
+                    if self._nav_summaries <= 2:
+                        self._log_ui_summary(xml, "no-nav")
                     subprocess.run(
                         ["adb", "shell", "su", "-c", "input keyevent BACK"],
                         capture_output=True, timeout=10)
                     time.sleep(3)
+                    # BACK on the app's root screen closes it and exposes
+                    # whatever is underneath. Bring VW back and stop there.
+                    if VW_PACKAGE not in (self._get_foreground_activity() or ""):
+                        log.warning("NAV: BACK left the VW app — relaunching")
+                        subprocess.run(
+                            ["adb", "shell", "am", "start",
+                             "-a", "android.intent.action.MAIN",
+                             "-c", "android.intent.category.LAUNCHER",
+                             VW_PACKAGE],
+                            capture_output=True, timeout=10)
+                        time.sleep(5)
+                        return True
                     # Check if we now have the bottom nav
                     xml2 = self._dump_ui_xml()
                     if xml2:
                         self._dismiss_vw_alert_dialogs(xml=xml2)
-                        home2 = self._find_ui_elements(xml2, content_desc="Home")
+                        home2 = _vw_tabs(xml2, "Home")
                         if home2:
                             home2_active = home2[0][3].get("clickable") == "false"
                             if not home2_active:
@@ -7556,6 +7588,29 @@ img{{max-width:100%;height:auto}}</style></head>
         except Exception as e:
             log.warning("UI_XML: dump failed: %s", e)
             return None
+
+    def _log_ui_summary(self, xml_str, tag, limit=8):
+        """Log a compact one-line summary of VW package UI elements."""
+        try:
+            import xml.etree.ElementTree as _ET
+            root = _ET.fromstring(xml_str)
+        except Exception:
+            return
+        labels = []
+        for node in root.iter("node"):
+            if node.get("package") != VW_PACKAGE:
+                continue
+            label = node.get("text") or node.get("content-desc") or ""
+            if label and label not in labels:
+                labels.append(label)
+        if not labels:
+            return
+        shown = labels[:limit]
+        extra = len(labels) - len(shown)
+        summary = " | ".join(shown)
+        if extra:
+            summary += f" | (+{extra} more)"
+        log.info("UI_SUMMARY[%s]: %s", tag, summary)
 
     def _find_ui_elements(self, xml_str, text=None, content_desc=None,
                           resource_id=None, class_name=None):
@@ -10749,6 +10804,54 @@ fi
                 return False  # global token is expiring/expired
         return True
 
+    def _token_expiries(self):
+        """Expiry times of every token currently held."""
+        with self._lock:
+            expiries = [t["expiry"] for t in self.tokens.values()]
+            if self.global_expiry:
+                expiries.append(self.global_expiry)
+        return expiries
+
+    def _next_keepalive_wait(self):
+        """Seconds until the next keepalive cycle: the usual 3 minutes, or
+        sooner so that a cycle lands just after the next token expiry."""
+        now = datetime.now()
+        ahead = [(e - now).total_seconds() for e in self._token_expiries()
+                 if e > now]
+        return min([180] + [secs + 5 for secs in ahead])
+
+    def _reopen_app_if_expired(self):
+        """Close and reopen the app when a token has just expired.
+
+        The app renews its token when it is reopened, but not while it sits
+        on the dashboard.  This keeps the process (and Frida) alive, unlike
+        the force-restart that follows if it doesn't work.  Tried once per
+        expiry.  Returns True if fresh tokens arrived.
+        """
+        now = datetime.now()
+        expired = [e for e in self._token_expiries() if e <= now]
+        if not expired or max(expired) == getattr(self, "_reopened_for", None):
+            return False
+        if self._handle_pending_login():
+            return False
+        self._reopened_for = max(expired)
+        log.info("Token expired — reopening the VW app to renew it")
+        if VW_PACKAGE in (self._get_foreground_activity() or ""):
+            subprocess.run(
+                ["adb", "shell", "su", "-c", "input keyevent BACK"],
+                capture_output=True, timeout=10)
+            time.sleep(3)
+        subprocess.run(
+            ["adb", "shell", "am", "start",
+             "-a", "android.intent.action.MAIN",
+             "-c", "android.intent.category.LAUNCHER",
+             VW_PACKAGE],
+            capture_output=True, timeout=10)
+        time.sleep(10)
+        self._navigate_to_vehicle()
+        time.sleep(20)
+        return self._tokens_are_fresh()
+
     def _handle_pending_login(self):
         """Give a login screen time to finish, then fill it in.
 
@@ -11046,9 +11149,9 @@ fi
         no_token_count = 0
 
         while self._running:
-            # Wait up to 3 minutes — _recovery_event wakes us immediately
-            # when _on_detached fires (instead of waiting the full 180s).
-            self._recovery_event.wait(timeout=180)
+            # Wait up to 3 minutes, or sooner if a token is about to expire.
+            # _recovery_event wakes us immediately when _on_detached fires.
+            self._recovery_event.wait(timeout=self._next_keepalive_wait())
             self._recovery_event.clear()
 
             # ── Maintenance mode: pause all screen-touching recovery so a
@@ -11325,6 +11428,13 @@ fi
                 self._periodic_vehicle_swap()
             except Exception as e:
                 log.error("KEEPALIVE: Vehicle swap error (non-fatal): %s", e)
+
+            # ── Try gentle reopen before force-restart ──
+            if needs_refresh and has_any_token:
+                if self._reopen_app_if_expired():
+                    log.info("Token renewed by reopening the app")
+                    no_token_count = 0
+                    continue
 
             if needs_refresh or not has_any_token:
                 # ── Step 1: wake the running app (~30s) ──
@@ -11691,7 +11801,7 @@ fi
         threading.Thread(target=_startup_prop_check, daemon=True).start()
 
         log.info("=" * 60)
-        log.info("VW Token Relay v1.60.6 running%s", " (NO FRIDA)" if not frida_ok else "")
+        log.info("VW Token Relay v%s running%s", RELAY_VERSION, " (NO FRIDA)" if not frida_ok else "")
         log.info("  MQTT: %s:%d", self.mqtt_host, self.mqtt_port)
         log.info("  Topics:")
         log.info("    %s/tokens       — current token state (retained)", MQTT_TOPIC_PREFIX)

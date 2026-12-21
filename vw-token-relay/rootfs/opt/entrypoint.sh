@@ -784,100 +784,6 @@ print('Saved /data/stock_boot.img',flush=True)
     fi
 }
 
-# ── Fix missing su binary via recovery mode ──
-# When Magisk's su binary is not available (e.g. zygisksu module disabled),
-# Checks if su/root access is available and tries non-disruptive fixes.
-# DOES NOT reboot the phone — reboots cause ADB authorization loss on this
-# device and the LineageOS recovery doesn't expose ADB shell anyway.
-# Instead: tries alternative su paths, tries to find Magisk Manager app,
-# and if nothing works, continues without root (Frida can still attempt
-# direct start, and MQTT commands remain available for manual fixing).
-fix_missing_su() {
-    # Quick test: can we run su?
-    if adb shell "su -c 'id'" 2>/dev/null | grep -q "uid=0"; then
-        echo "SU: Root access working"
-        return 0
-    fi
-
-    echo "SU: Root access NOT available — su binary not in PATH"
-
-    # ── Strategy 1: Try alternative su binary paths ──
-    echo "SU: Trying alternative su binary paths..."
-    for SU_PATH in \
-        /debug_ramdisk/su \
-        /debug_ramdisk/.magisk/su \
-        /debug_ramdisk/.magisk/busybox/su \
-        /system/xbin/su \
-        /system/bin/.ext/su \
-        /sbin/su \
-        /data/adb/magisk/su \
-        /data/adb/magisk/magisk64; do
-        SU_TEST=$(adb shell "${SU_PATH} -c 'id'" 2>/dev/null | tr -d '\r')
-        if echo "${SU_TEST}" | grep -q "uid=0"; then
-            echo "SU: Found working su at ${SU_PATH}!"
-            # Create a wrapper script in /data/local/tmp for convenience
-            adb shell "echo '#!/system/bin/sh' > /data/local/tmp/su_wrapper.sh && echo 'exec ${SU_PATH} \"\$@\"' >> /data/local/tmp/su_wrapper.sh && chmod 755 /data/local/tmp/su_wrapper.sh" 2>/dev/null
-            return 0
-        fi
-    done
-    echo "SU: No alternative su paths found"
-
-    # ── Strategy 2: Try magisk64 binary directly ──
-    echo "SU: Looking for magisk binary..."
-    MAGISK_BIN=$(adb shell "find /debug_ramdisk /data/adb/magisk 2>/dev/null -name 'magisk64' -o -name 'magisk32' | head -1" 2>/dev/null | tr -d '\r')
-    if [ -n "${MAGISK_BIN}" ]; then
-        echo "SU: Found magisk binary at ${MAGISK_BIN}"
-        SU_TEST=$(adb shell "${MAGISK_BIN} su -c 'id'" 2>/dev/null | tr -d '\r')
-        if echo "${SU_TEST}" | grep -q "uid=0"; then
-            echo "SU: magisk binary provides root!"
-            return 0
-        fi
-        echo "SU: magisk binary found but su subcommand failed"
-    fi
-
-    # ── Strategy 3: Try to find and use Magisk Manager app ──
-    echo "SU: Looking for Magisk Manager app..."
-    # Magisk Manager may have a randomized package name, search for its activity
-    MGISK_PKG=""
-    for PKG in $(adb shell "pm list packages -3 2>/dev/null" | sed 's/package://g' | tr -d '\r'); do
-        # Check if this package has Magisk's main activity class
-        PKG_INFO=$(adb shell "dumpsys package ${PKG} 2>/dev/null | grep -i 'com.topjohnwu.magisk.ui.MainActivity'" 2>/dev/null | tr -d '\r')
-        if [ -n "${PKG_INFO}" ]; then
-            MGISK_PKG="${PKG}"
-            break
-        fi
-    done
-
-    if [ -n "${MGISK_PKG}" ]; then
-        echo "SU: Found Magisk Manager: ${MGISK_PKG}"
-        echo "SU: Note — Magisk Manager can manage modules but module changes require a reboot"
-    else
-        echo "SU: Magisk Manager not found (may be uninstalled or hidden)"
-    fi
-
-    # ── Strategy 4: Check magiskd process and mount state ──
-    echo "SU: Diagnostic info:"
-    echo "SU: magiskd process: $(adb shell 'ps -A 2>/dev/null | grep magiskd' 2>/dev/null | tr -d '\r')"
-    echo "SU: magisk mounts: $(adb shell 'mount 2>/dev/null | grep magisk | head -5' 2>/dev/null | tr -d '\r')"
-    echo "SU: verifiedbootstate: $(adb shell 'getprop ro.boot.verifiedbootstate' 2>/dev/null | tr -d '\r')"
-    echo "SU: Module disable files: $(adb shell 'ls /data/adb/modules/*/disable 2>/dev/null || echo none-visible' 2>/dev/null | tr -d '\r')"
-
-    echo ""
-    echo "SU: ════════════════════════════════════════════════"
-    echo "SU: ROOT ACCESS NOT AVAILABLE"
-    echo "SU: The su binary is missing. This typically means the zygisksu"
-    echo "SU: Magisk module is disabled. To fix:"
-    echo "SU:   1. Open Magisk Manager on the phone"
-    echo "SU:   2. Go to Modules tab"
-    echo "SU:   3. Enable the 'zygisksu' module"
-    echo "SU:   4. Reboot the phone"
-    echo "SU: Or via MQTT: publish to vw/cmd/adb_shell with 'reboot recovery'"
-    echo "SU: then manually fix in recovery mode."
-    echo "SU: Continuing startup without root — Frida will try direct start."
-    echo "SU: ════════════════════════════════════════════════"
-    return 1
-}
-
 # ── Synchronous PIF install (runs BEFORE frida-server) ──
 # Checks whether PlayIntegrityFork is installed on the phone.
 # If missing, downloads + installs it via Magisk, reboots the phone,
@@ -1010,11 +916,6 @@ ensure_phone_ready() {
         fi
     fi
 
-    # ── Ensure su/root access is available ──
-    # If su is missing (e.g. zygisksu module disabled), fix via recovery mode.
-    # Must run before PIF/Frida checks which all require su.
-    fix_missing_su
-
     # ── Ensure PIF is installed BEFORE starting Frida ──
     # This is synchronous: if PIF needs installing, the phone reboots and
     # we wait here until it's back. Frida-server has not started yet, so
@@ -1030,11 +931,8 @@ ensure_phone_ready() {
         adb shell "killall frida-server" 2>/dev/null || true
     sleep 1
 
-    # Check server version on phone (try with su first, then without)
+    # Check server version on phone
     FRIDA_SERVER_VER=$(adb shell "su -c '/data/local/tmp/frida-server --version'" 2>/dev/null | tr -d '\r\n' || echo "")
-    if [ -z "${FRIDA_SERVER_VER}" ]; then
-        FRIDA_SERVER_VER=$(adb shell "/data/local/tmp/frida-server --version" 2>/dev/null | tr -d '\r\n' || echo "")
-    fi
     echo "Frida server version on phone: ${FRIDA_SERVER_VER:-not found}"
 
     if [ "${FRIDA_SERVER_VER}" != "${FRIDA_CLIENT_VER}" ] && [ "${FRIDA_CLIENT_VER}" != "unknown" ]; then
@@ -1058,10 +956,7 @@ ensure_phone_ready() {
     fi
 
     echo "Starting frida-server on phone..."
-    if ! adb shell "su -c '/data/local/tmp/frida-server -D &'" 2>/dev/null; then
-        echo "WARNING: su -c failed for frida-server, trying direct start..."
-        adb shell "/data/local/tmp/frida-server -D &" 2>/dev/null || true
-    fi
+    adb shell "su -c '/data/local/tmp/frida-server -D &'" 2>/dev/null || true
     sleep 3
 
     # Wake screen so app can launch properly
