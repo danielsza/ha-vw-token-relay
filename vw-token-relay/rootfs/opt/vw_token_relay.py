@@ -992,6 +992,8 @@ class VWTokenRelay:
                     "abilist": "getprop ro.product.cpu.abilist",
                     "abi": "getprop ro.product.cpu.abi",
                     "sdk": "getprop ro.build.version.sdk",
+                    "root_method": "test -d /data/adb/ap && echo apatch || (test -d /data/adb/ksu && echo kernelsu || (test -d /data/adb/magisk && echo magisk || echo unknown))",
+                    "apatch_version": "cat /data/adb/ap/version 2>/dev/null || echo NOT_FOUND",
                     "magisk_version": "magisk -v",
                     "magisk_versioncode": "magisk -V",
                     "modules": "ls /data/adb/modules/",
@@ -9196,6 +9198,73 @@ img{{max-width:100%;height:auto}}</style></head>
         except Exception as e:
             log.error("PIF update error: %s", e)
 
+    # ── Root method detection ────────────────────────────────────────
+    def _detect_root_method(self):
+        """Detect which root solution is active on the phone.
+
+        Returns one of: 'apatch', 'kernelsu', 'magisk', or 'unknown'.
+        APatch lives at /data/adb/ap/ and provides apd.
+        KernelSU lives at /data/adb/ksu/ and provides ksud.
+        Magisk lives at /data/adb/magisk/ and provides the magisk binary.
+        """
+        cached = getattr(self, "_root_method_cache", None)
+        if cached:
+            return cached
+        checks = [
+            ("apatch",   "test -d /data/adb/ap && echo YES"),
+            ("kernelsu", "test -d /data/adb/ksu && echo YES"),
+            ("magisk",   "test -d /data/adb/magisk && echo YES"),
+        ]
+        for method, cmd in checks:
+            try:
+                r = subprocess.run(
+                    ["adb", "shell", "su", "-c", cmd],
+                    capture_output=True, text=True, timeout=5)
+                if "YES" in r.stdout:
+                    log.info("ROOT_DETECT: Root method is %s", method)
+                    self._root_method_cache = method
+                    return method
+            except Exception:
+                pass
+        log.info("ROOT_DETECT: Could not determine root method")
+        self._root_method_cache = "unknown"
+        return "unknown"
+
+    def _is_pif_active(self):
+        """Check whether a PIF/Zygisk injection framework is actually active.
+
+        APatch hides root at kernel level — no Zygisk, no PIF module, so any
+        pif.prop on disk is a stale leftover and should be ignored. Returns
+        True only when Magisk+Zygisk (or KernelSU with PIF) is the root
+        method AND a PIF module is installed.
+        """
+        root = self._detect_root_method()
+        if root == "apatch":
+            log.debug("PROP_UNIFY: APatch detected — PIF not active (kernel-level hiding)")
+            return False
+        # For Magisk/KernelSU, check if a PIF module is actually installed
+        try:
+            r = subprocess.run(
+                ["adb", "shell", "su", "-c",
+                 "ls /data/adb/modules/playintegrityfix/module.prop 2>/dev/null && echo PIF_FOUND || echo PIF_MISSING"],
+                capture_output=True, text=True, timeout=5)
+            if "PIF_FOUND" in r.stdout:
+                return True
+        except Exception:
+            pass
+        # Also check for TrickyStore PIF
+        try:
+            r = subprocess.run(
+                ["adb", "shell", "su", "-c",
+                 "ls /data/adb/modules/tricky_store/module.prop 2>/dev/null && echo TS_FOUND || echo TS_MISSING"],
+                capture_output=True, text=True, timeout=5)
+            if "TS_FOUND" in r.stdout:
+                return True
+        except Exception:
+            pass
+        log.debug("PROP_UNIFY: No PIF module installed — pif.prop is stale")
+        return False
+
     # ── Prop Unify — close device identity mismatch ─────────────────
     def _check_prop_mismatch(self):
         """Compare PIF-spoofed identity vs real system props.
@@ -9206,6 +9275,13 @@ img{{max-width:100%;height:auto}}</style></head>
         the mismatch triggers a 401. prop_unify closes this gap.
         """
         try:
+            # Skip entirely when PIF isn't active (e.g. APatch — kernel-level
+            # root hiding needs no fingerprint spoofing, so any pif.prop on
+            # disk is a stale leftover).
+            if not self._is_pif_active():
+                log.debug("PROP_UNIFY: PIF not active — skipping mismatch check")
+                return None
+
             # Read the active PIF config (custom.pif.prop takes precedence)
             # /data/adb/pif.prop is the primary location for PIF inject-s
             pif_values = {}
@@ -11788,6 +11864,8 @@ fi
         def _startup_prop_check():
             try:
                 time.sleep(10)  # let phone settle
+                root = self._detect_root_method()
+                log.info("STARTUP: Root method: %s", root)
                 mismatch = self._check_prop_mismatch()
                 if mismatch and mismatch.get("has_mismatch"):
                     log.info("STARTUP: Device identity mismatch detected — auto-running prop_unify")
@@ -11795,7 +11873,7 @@ fi
                 elif mismatch and not mismatch.get("has_mismatch"):
                     log.info("STARTUP: Device identity props unified — no action needed")
                 else:
-                    log.info("STARTUP: No PIF config active — prop_unify not needed")
+                    log.info("STARTUP: No PIF active — prop_unify not needed")
             except Exception as e:
                 log.warning("STARTUP: prop_unify check failed: %s", e)
         threading.Thread(target=_startup_prop_check, daemon=True).start()
