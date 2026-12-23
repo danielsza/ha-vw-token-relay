@@ -14,8 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm \
     && python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir \
-        frida==17.22.2 \
-        frida-tools==14.11.0 \
+        frida==17.32.2 \
+        frida-tools==14.13.2 \
         paho-mqtt \
         PyJWT \
         cryptography \
@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261223-v1.61.3-playstore-autosignin" > /tmp/.build_marker
+RUN echo "force-rebuild-20261223-v1.61.4-frida-upgrade-keepalive-fix" > /tmp/.build_marker
 
 # Pass add-on version into the image so the relay can log it.
 ARG BUILD_VERSION
