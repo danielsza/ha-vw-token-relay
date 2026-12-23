@@ -43,7 +43,7 @@ def _start_status_monitor():
             import paho.mqtt.client as mqtt
             host, port, user, pw = _mqtt_config()
 
-            def on_connect(client, userdata, flags, rc, properties=None):
+            def on_connect(client, userdata, flags, *args):
                 client.subscribe([
                     ('vw/maintenance', 0),
                     ('vw/auto_paused', 0),
@@ -55,14 +55,18 @@ def _start_status_monitor():
                 with _relay_status_lock:
                     _relay_status[topic] = value
 
-            c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
-                            client_id='vw-web-status-mon')
+            # Support both paho v1 and v2
+            try:
+                c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                                client_id='vw-web-status-mon')
+            except (AttributeError, TypeError):
+                c = mqtt.Client(client_id='vw-web-status-mon')
             if user:
                 c.username_pw_set(user, pw)
             c.on_connect = on_connect
             c.on_message = on_message
             c.connect(host, port)
-            c.loop_forever(retry_first_connection=True)
+            c.loop_forever()
         except Exception as e:
             print(f"WebRemote: status monitor error: {e}", file=sys.stderr)
 
