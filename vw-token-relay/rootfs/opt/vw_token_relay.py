@@ -686,6 +686,7 @@ class VWTokenRelay:
         self._auto_pause_threshold = 10   # consecutive login failures before auto-pause
         self._auto_pause_notified = False # whether auto-pause notification was sent
         self._playstore_recovery_attempted = False  # prevent repeated Play Store recovery
+        self._playstore_signin_attempted = False   # prevent repeated Play Store sign-in
         self._last_auto_pause_time = None  # when auto-pause was last triggered
 
         # Pipeline health tracking (for HA auto-recovery automation)
@@ -937,6 +938,7 @@ class VWTokenRelay:
                 self._auto_paused = False
                 self._auto_pause_notified = False
                 self._playstore_recovery_attempted = False
+                self._playstore_signin_attempted = False
                 log.info("MAINTENANCE: disabled — normal operation resumed%s",
                          " (was auto-paused)" if was_auto else "")
                 self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
@@ -10063,6 +10065,7 @@ fi
                     self._auto_paused = False
                     self._auto_pause_notified = False
                     self._playstore_recovery_attempted = False
+                    self._playstore_signin_attempted = False
                     self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
                     self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
             elif not _granted:
@@ -10984,19 +10987,445 @@ fi
             log.warning("PLAYSTORE: Health check failed: %s", e)
             return "unknown"
 
-    def _attempt_playstore_recovery(self):
-        """Try to recover from Play Store sign-out by clearing GMS data + reboot.
+    def _fix_playstore_crash(self):
+        """Fix 'Play Store keeps stopping' by clearing Play Store data.
 
-        This forces GMS to re-authenticate on next boot, which sometimes
-        re-establishes the Google account session.  Returns True if recovery
-        was attempted (not necessarily successful).
+        Returns True if the fix was applied.
+        """
+        try:
+            # Check if Play Store is crash-looping by looking for the crash
+            # notification or the error dialog in the UI
+            r = subprocess.run(
+                ["adb", "shell", "dumpsys", "activity", "processes"],
+                capture_output=True, text=True, timeout=15,
+            )
+            output = r.stdout or ""
+            # Check for crash state — "has crashed" or "stopped" state
+            vending_crashed = False
+            if "com.android.vending" in output:
+                # Also try UI check for the crash dialog
+                xml = self._dump_ui_xml()
+                if xml:
+                    crash_texts = ["keeps stopping", "Play Store keeps stopping",
+                                   "keeps crashing", "has stopped"]
+                    for ct in crash_texts:
+                        if self._find_ui_elements(xml, text=ct):
+                            vending_crashed = True
+                            break
+
+            if not vending_crashed:
+                # Also check notification bar for crash notification
+                r2 = subprocess.run(
+                    ["adb", "shell", "dumpsys", "notification"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                notif_out = r2.stdout or ""
+                if "keeps stopping" in notif_out and "vending" in notif_out:
+                    vending_crashed = True
+
+            if vending_crashed:
+                log.warning("PLAYSTORE_CRASH: 'Play Store keeps stopping' detected — clearing data")
+                subprocess.run(
+                    ["adb", "shell", "pm", "clear", "com.android.vending"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                time.sleep(3)
+                # Dismiss any remaining dialog
+                subprocess.run(
+                    ["adb", "shell", "input", "keyevent", "KEYCODE_HOME"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                log.info("PLAYSTORE_CRASH: Play Store data cleared, rebooting phone")
+                subprocess.run(
+                    ["adb", "shell", "setprop", "sys.powerctl", "reboot"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                return True
+            return False
+        except Exception as e:
+            log.warning("PLAYSTORE_CRASH: Check failed: %s", e)
+            return False
+
+    def _attempt_playstore_signin(self):
+        """Try to sign into Play Store using stored Google credentials.
+
+        When Play Store shows a sign-in notification or the Google account
+        is missing, this opens Play Store, navigates the sign-in flow,
+        and enters the stored google_email/google_password.
+
+        Returns True if sign-in was attempted, False if skipped.
+        """
+        if self._playstore_signin_attempted:
+            log.info("PLAYSTORE_SIGNIN: Already attempted this cycle — skipping")
+            return False
+
+        if not self.google_email or not self.google_password:
+            log.warning("PLAYSTORE_SIGNIN: No google_email/google_password configured — skipping")
+            return False
+
+        self._playstore_signin_attempted = True
+        log.info("PLAYSTORE_SIGNIN: ====== Starting Play Store auto sign-in ======")
+
+        # Pause the relay loop to prevent interference
+        was_paused = self._maintenance.is_set()
+        self._maintenance.set()
+
+        def _adb(cmd_str, timeout=10):
+            try:
+                r = subprocess.run(
+                    ["adb", "shell"] + cmd_str.split(),
+                    capture_output=True, text=True, timeout=timeout)
+                return r.stdout.strip()
+            except Exception as e:
+                log.warning("PLAYSTORE_SIGNIN: adb failed: %s", e)
+                return ""
+
+        def _adb_su(cmd_str, timeout=10):
+            try:
+                r = subprocess.run(
+                    ["adb", "shell", "su", "-c", cmd_str],
+                    capture_output=True, text=True, timeout=timeout)
+                return r.stdout.strip()
+            except Exception as e:
+                log.warning("PLAYSTORE_SIGNIN: adb su failed: %s", e)
+                return ""
+
+        def _tap(x, y, desc=""):
+            log.info("PLAYSTORE_SIGNIN: tap(%d, %d) %s", x, y, desc)
+            _adb(f"input tap {x} {y}")
+            time.sleep(1.5)
+
+        try:
+            # First, check if Play Store is crash-looping
+            if self._fix_playstore_crash():
+                log.info("PLAYSTORE_SIGNIN: Play Store was crashing — fixed, "
+                         "will retry sign-in next cycle")
+                return True  # recovery attempted but need reboot first
+
+            # Wake screen
+            self._wake_screen()
+            time.sleep(1)
+
+            # Stop VW app from stealing focus
+            _adb_su(f"pm disable {VW_PACKAGE}")
+            _adb_su(f"am force-stop {VW_PACKAGE}")
+            _adb("input keyevent KEYCODE_HOME")
+            time.sleep(1)
+
+            # ── Step 1: Check if Google account exists ──
+            account_check = _adb_su(
+                "dumpsys account | grep -c 'Account.*type=com.google'")
+            has_google = account_check.strip() not in ("0", "")
+            log.info("PLAYSTORE_SIGNIN: Google account present: %s (count=%s)",
+                     has_google, account_check.strip())
+
+            if has_google:
+                # Account exists — just open Play Store to trigger re-auth
+                log.info("PLAYSTORE_SIGNIN: Account exists — opening Play Store "
+                         "to trigger re-authentication")
+                _adb("am start -a android.intent.action.MAIN "
+                     "-n com.android.vending/com.google.android.finsky.activities.MainActivity")
+                time.sleep(5)
+
+                # Check if Play Store opened OK or is showing a sign-in prompt
+                xml = self._dump_ui_xml()
+                if xml:
+                    # Check for sign-in prompts
+                    signin_texts = ["Sign in", "sign in", "Complete setup",
+                                    "Finish setting up", "Add your account",
+                                    "Use your Google Account"]
+                    found_signin = False
+                    for st in signin_texts:
+                        if self._find_ui_elements(xml, text=st):
+                            found_signin = True
+                            log.info("PLAYSTORE_SIGNIN: Sign-in prompt found: '%s'", st)
+                            break
+
+                    if not found_signin:
+                        # Play Store opened normally — account is fine
+                        log.info("PLAYSTORE_SIGNIN: Play Store opened normally — "
+                                 "no sign-in needed")
+                        _adb("input keyevent KEYCODE_HOME")
+                        return False
+
+                    # Found sign-in prompt — tap through it
+                    sign_in_btns = self._find_ui_elements(xml, text="Sign in")
+                    if sign_in_btns:
+                        cx, cy, _, _ = sign_in_btns[0]
+                        _tap(cx, cy, "Sign in button")
+                        time.sleep(5)
+                    else:
+                        # Try tapping "Add your account" or similar
+                        for btn_text in ["Add your account", "Complete setup",
+                                         "Finish setting up"]:
+                            btns = self._find_ui_elements(xml, text=btn_text)
+                            if btns:
+                                cx, cy, _, _ = btns[0]
+                                _tap(cx, cy, f"{btn_text} button")
+                                time.sleep(5)
+                                break
+
+                # After tapping sign-in, we may land on the Google sign-in page
+                # or the account picker (if the account still exists in GMS)
+                xml = self._dump_ui_xml()
+                if xml:
+                    # Check if we're on account picker (email already shown)
+                    acct_elems = self._find_ui_elements(xml, text=self.google_email)
+                    if acct_elems:
+                        cx, cy, _, _ = acct_elems[0]
+                        _tap(cx, cy, f"Select account {self.google_email}")
+                        time.sleep(5)
+                        log.info("PLAYSTORE_SIGNIN: Selected existing account from picker")
+                        # Handle I agree / Terms of Service screens
+                        self._handle_google_post_login_screens(_adb, _tap)
+                        log.info("PLAYSTORE_SIGNIN: ====== Completed (account picker) ======")
+                        return True
+            else:
+                # No Google account — need full sign-in via Settings
+                log.info("PLAYSTORE_SIGNIN: No Google account — going through "
+                         "Settings → Add Account")
+                _adb("am start -a android.settings.ADD_ACCOUNT_SETTINGS")
+                time.sleep(3)
+
+                # Tap "Google" in account type list
+                xml = self._dump_ui_xml()
+                if xml:
+                    elems = self._find_ui_elements(xml, text="Google")
+                    if elems:
+                        cx, cy, _, _ = elems[0]
+                        _tap(cx, cy, "Google account type")
+                    else:
+                        _tap(280, 485, "Google account type (fallback)")
+                time.sleep(5)
+
+            # ── Step 2: Google sign-in flow (email → password) ──
+            # Wait for email field
+            email_entered = False
+            for attempt in range(6):
+                xml = self._dump_ui_xml()
+                if not xml:
+                    time.sleep(3)
+                    continue
+
+                # Look for email field by resource-id
+                elems = self._find_ui_elements(xml, resource_id="identifierId")
+                if elems:
+                    cx, cy, _, _ = elems[0]
+                    _tap(cx, cy, "email field")
+                    time.sleep(0.5)
+                    escaped_email = self.google_email.replace("@", "\\@")
+                    _adb_su(f"input text {escaped_email}")
+                    time.sleep(0.3)
+                    _adb("input keyevent 66")  # Enter
+                    log.info("PLAYSTORE_SIGNIN: Email entered")
+                    email_entered = True
+                    break
+
+                # Check for "Email or phone" label
+                ep_elems = self._find_ui_elements(xml, text="Email or phone")
+                if ep_elems:
+                    # Tap the field area (below the label)
+                    cx, cy, _, _ = ep_elems[0]
+                    _tap(cx, cy + 50, "email field (near label)")
+                    time.sleep(0.5)
+                    escaped_email = self.google_email.replace("@", "\\@")
+                    _adb_su(f"input text {escaped_email}")
+                    time.sleep(0.3)
+                    _adb("input keyevent 66")
+                    log.info("PLAYSTORE_SIGNIN: Email entered (via label)")
+                    email_entered = True
+                    break
+
+                log.info("PLAYSTORE_SIGNIN: Waiting for email field (attempt %d)...", attempt)
+                time.sleep(3)
+
+            if not email_entered:
+                log.warning("PLAYSTORE_SIGNIN: Could not find email field — aborting")
+                _adb("input keyevent KEYCODE_HOME")
+                return True  # still counts as attempted
+
+            time.sleep(8)  # wait for password page
+
+            # ── Step 3: Password entry ──
+            pw_entered = False
+            for attempt in range(6):
+                xml = self._dump_ui_xml()
+                if not xml:
+                    time.sleep(3)
+                    continue
+
+                elems = self._find_ui_elements(xml, resource_id="password")
+                if not elems:
+                    elems = self._find_ui_elements(xml, resource_id="passwordInput")
+                if elems:
+                    cx, cy, _, _ = elems[0]
+                    _tap(cx, cy, "password field")
+                    time.sleep(0.5)
+                    _adb_su(f"input text {self.google_password}")
+                    time.sleep(0.3)
+                    _adb("input keyevent 66")
+                    log.info("PLAYSTORE_SIGNIN: Password entered")
+                    pw_entered = True
+                    break
+
+                pw_label = self._find_ui_elements(xml, text="Enter your password")
+                if pw_label:
+                    cx, cy, _, _ = pw_label[0]
+                    _tap(cx, cy + 50, "password field (near label)")
+                    time.sleep(0.5)
+                    _adb_su(f"input text {self.google_password}")
+                    time.sleep(0.3)
+                    _adb("input keyevent 66")
+                    log.info("PLAYSTORE_SIGNIN: Password entered (via label)")
+                    pw_entered = True
+                    break
+
+                log.info("PLAYSTORE_SIGNIN: Waiting for password field (attempt %d)...", attempt)
+                time.sleep(3)
+
+            if not pw_entered:
+                log.warning("PLAYSTORE_SIGNIN: Could not find password field — aborting")
+                _adb("input keyevent KEYCODE_HOME")
+                return True
+
+            time.sleep(10)  # wait for Google to process
+
+            # ── Step 4: Handle post-login screens ──
+            self._handle_google_post_login_screens(_adb, _tap)
+
+            # ── Step 5: Verify ──
+            time.sleep(3)
+            account_check = _adb_su(
+                "dumpsys account | grep -c 'Account.*type=com.google'")
+            log.info("PLAYSTORE_SIGNIN: Google account count after sign-in: %s",
+                     account_check.strip())
+
+            if account_check.strip() not in ("0", ""):
+                log.info("PLAYSTORE_SIGNIN: ====== SUCCESS — Google account restored ======")
+                self.mqttc.publish(
+                    f"{MQTT_TOPIC_PREFIX}/playstore_health", "ok", retain=True)
+                # Clear GMS data to force fresh attestation with new account
+                subprocess.run(
+                    ["adb", "shell", "pm", "clear", "com.google.android.gms"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                log.info("PLAYSTORE_SIGNIN: Cleared GMS data for fresh PI attestation")
+                time.sleep(2)
+                # Reboot for clean state
+                subprocess.run(
+                    ["adb", "shell", "setprop", "sys.powerctl", "reboot"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                log.info("PLAYSTORE_SIGNIN: Reboot sent for fresh PI attestation")
+            else:
+                log.warning("PLAYSTORE_SIGNIN: Account may not have been added")
+
+            return True
+
+        except Exception as e:
+            log.error("PLAYSTORE_SIGNIN: Failed: %s", e)
+            return True  # still counts as attempted
+        finally:
+            # Re-enable VW app
+            try:
+                _adb_su(f"pm enable {VW_PACKAGE}")
+            except Exception:
+                pass
+            # Restore maintenance state if we weren't paused before
+            if not was_paused:
+                self._maintenance.clear()
+            # Go home
+            try:
+                _adb("input keyevent KEYCODE_HOME")
+            except Exception:
+                pass
+
+    def _handle_google_post_login_screens(self, _adb, _tap):
+        """Handle Google's post-login screens (I agree, Don't back up, etc.)."""
+        for screen_attempt in range(8):
+            xml = self._dump_ui_xml()
+            if not xml:
+                time.sleep(3)
+                continue
+
+            # Check for "I agree"
+            elems = self._find_ui_elements(xml, text="I agree")
+            if elems:
+                cx, cy, _, _ = elems[0]
+                _tap(cx, cy, "I agree")
+                time.sleep(3)
+                continue
+
+            # Check for "More" (precedes I agree)
+            elems = self._find_ui_elements(xml, text="More")
+            if elems:
+                cx, cy, _, _ = elems[0]
+                _tap(cx, cy, "More")
+                time.sleep(2)
+                continue
+
+            # Check for "Accept" / "ACCEPT"
+            for accept_text in ["Accept", "ACCEPT"]:
+                elems = self._find_ui_elements(xml, text=accept_text)
+                if elems:
+                    cx, cy, _, _ = elems[0]
+                    _tap(cx, cy, accept_text)
+                    time.sleep(3)
+                    break
+            else:
+                # Check for "Don't back up" or "Skip"
+                for skip_text in ["Don't back up", "Don\u2019t back up", "Skip"]:
+                    elems = self._find_ui_elements(xml, text=skip_text)
+                    if elems:
+                        cx, cy, _, _ = elems[0]
+                        _tap(cx, cy, skip_text)
+                        time.sleep(3)
+                        break
+                else:
+                    # Check for wrong password
+                    if self._find_ui_elements(xml, text="Wrong password"):
+                        log.error("PLAYSTORE_SIGNIN: Wrong password! "
+                                  "Check google_password config")
+                        break
+                    # Check for 2FA (we can't handle this automatically)
+                    twofa_texts = ["2-Step Verification", "Verify it's you",
+                                   "Enter code", "verification code"]
+                    if any(self._find_ui_elements(xml, text=t) for t in twofa_texts):
+                        log.warning("PLAYSTORE_SIGNIN: 2FA required — "
+                                    "requesting code via MQTT")
+                        code = self._await_twofa_code(xml, _adb, _tap)
+                        if code is None:
+                            log.error("PLAYSTORE_SIGNIN: 2FA timeout — aborting")
+                            break
+                        time.sleep(6)
+                        continue
+                    # No more screens to handle — probably done
+                    log.info("PLAYSTORE_SIGNIN: No more post-login screens")
+                    break
+
+    def _attempt_playstore_recovery(self):
+        """Try to recover from Play Store sign-out.
+
+        Recovery ladder:
+        1. Try Play Store auto sign-in (enters Google creds via ADB UI)
+        2. If sign-in fails/already tried → clear GMS data + reboot
+
+        Returns True if recovery was attempted (not necessarily successful).
         """
         if self._playstore_recovery_attempted:
             log.info("PLAYSTORE: Recovery already attempted this cycle — skipping")
             return False
 
+        # Step 1: Try auto sign-in first (less destructive)
+        if not self._playstore_signin_attempted:
+            log.info("PLAYSTORE: Trying auto sign-in before GMS reset")
+            if self._attempt_playstore_signin():
+                # Sign-in was attempted — give it a chance before escalating
+                return True
+
+        # Step 2: Escalate to GMS clear + reboot
         self._playstore_recovery_attempted = True
-        log.warning("PLAYSTORE: Attempting recovery — clearing GMS data + reboot")
+        log.warning("PLAYSTORE: Sign-in didn't work — clearing GMS data + reboot")
 
         try:
             # Clear GMS data
@@ -11140,6 +11569,7 @@ fi
                 self._auto_paused = False
                 self._auto_pause_notified = False
                 self._playstore_recovery_attempted = False
+                self._playstore_signin_attempted = False
                 self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
                 self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
         else:
@@ -11950,6 +12380,7 @@ fi
                             self._auto_paused = False
                             self._auto_pause_notified = False
                             self._playstore_recovery_attempted = False
+                            self._playstore_signin_attempted = False
                             self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
                             self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
                 elif token_age_min > 45 and login_recovering:
