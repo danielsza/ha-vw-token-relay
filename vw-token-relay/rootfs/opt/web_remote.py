@@ -31,6 +31,44 @@ _screenshot_cache = None
 _screenshot_time = 0
 SCREENSHOT_CACHE_MS = 800  # min ms between screencaps
 
+# Background relay status (updated via MQTT retained messages)
+_relay_status = {'maintenance': 'unknown', 'auto_paused': 'unknown'}
+_relay_status_lock = threading.Lock()
+
+
+def _start_status_monitor():
+    """Background thread subscribing to relay status MQTT topics."""
+    def _run():
+        try:
+            import paho.mqtt.client as mqtt
+            host, port, user, pw = _mqtt_config()
+
+            def on_connect(client, userdata, flags, rc, properties=None):
+                client.subscribe([
+                    ('vw/maintenance', 0),
+                    ('vw/auto_paused', 0),
+                ])
+
+            def on_message(client, userdata, msg):
+                topic = msg.topic.split('/')[-1]
+                value = msg.payload.decode().strip()
+                with _relay_status_lock:
+                    _relay_status[topic] = value
+
+            c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                            client_id='vw-web-status-mon')
+            if user:
+                c.username_pw_set(user, pw)
+            c.on_connect = on_connect
+            c.on_message = on_message
+            c.connect(host, port)
+            c.loop_forever(retry_first_connection=True)
+        except Exception as e:
+            print(f"WebRemote: status monitor error: {e}", file=sys.stderr)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+
 
 def _mqtt_config():
     """Read MQTT connection details from the add-on options (env fallback)."""
@@ -182,6 +220,9 @@ h1 { font-size: 14px; color: #888; margin: 4px 0; }
         <div class="sep"></div>
         <button onclick="sendSwipe(360,1400,360,600,300)">Swipe Up</button>
         <button onclick="sendSwipe(360,600,360,1400,300)">Swipe Down</button>
+        <div class="sep"></div>
+        <button id="pauseBtn" onclick="togglePause()" style="font-weight:bold;">&#9208; Pause Relay</button>
+        <button id="rebootBtn" onclick="rebootPhone()" style="background:#4a2a2a;border-color:#a44;">&#8635; Reboot Phone</button>
     </div>
 </div>
 <div class="status" id="status">Connecting...</div>
@@ -399,6 +440,77 @@ document.addEventListener('visibilitychange', () => {
     if (!document.hidden && autoPause.checked) refreshNow();
 });
 
+// --- Relay control (pause / reboot) ---
+let relayPaused = false;
+let relayAutoPaused = false;
+
+function updatePauseBtn() {
+    const btn = document.getElementById('pauseBtn');
+    if (relayPaused || relayAutoPaused) {
+        btn.innerHTML = '&#9654; Resume Relay';
+        btn.style.background = '#4a2a2a';
+        btn.style.borderColor = '#a44';
+    } else {
+        btn.innerHTML = '&#9208; Pause Relay';
+        btn.style.background = '#2a2a4a';
+        btn.style.borderColor = '#444';
+    }
+}
+
+async function fetchRelayStatus() {
+    try {
+        const r = await fetch('relay_status');
+        if (!r.ok) return;
+        const j = await r.json();
+        relayPaused = j.maintenance === 'on';
+        relayAutoPaused = j.auto_paused === 'on';
+        updatePauseBtn();
+    } catch(e) {}
+}
+
+async function togglePause() {
+    const action = (relayPaused || relayAutoPaused) ? 'resume' : 'pause';
+    setStatus(action === 'pause' ? 'Pausing relay...' : 'Resuming relay...', true);
+    try {
+        const r = await fetch('relay', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({action})
+        });
+        const j = await r.json();
+        if (j.ok) {
+            relayPaused = action === 'pause';
+            relayAutoPaused = false;
+            updatePauseBtn();
+            setStatus(relayPaused ? 'Relay paused' : 'Relay resumed', true);
+        } else {
+            setStatus('Failed: ' + (j.error || 'unknown'), false);
+        }
+    } catch(e) { setStatus('Failed: ' + e, false); }
+}
+
+async function rebootPhone() {
+    if (!confirm('Reboot the phone?\\nThe relay will be offline for about 60 seconds.')) return;
+    setStatus('Rebooting phone...', true);
+    try {
+        const r = await fetch('relay', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({action: 'reboot'})
+        });
+        const j = await r.json();
+        if (j.ok) {
+            setStatus('Phone rebooting — wait ~60s', true);
+        } else {
+            setStatus('Reboot failed: ' + (j.error || 'unknown'), false);
+        }
+    } catch(e) { setStatus('Reboot failed: ' + e, false); }
+}
+
+// Poll relay status every 10s
+fetchRelayStatus();
+setInterval(fetchRelayStatus, 10000);
+
 // Start
 startRefresh();
 </script>
@@ -457,6 +569,12 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
             except:
                 connected = False
             self._send_json({'connected': connected})
+
+        elif path == '/relay_status':
+            # Return current relay maintenance/auto_paused state
+            with _relay_status_lock:
+                status = dict(_relay_status)
+            self._send_json(status)
 
         else:
             # Fall through to serve static files from /share/ (legacy)
@@ -531,6 +649,36 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
 
             except Exception as e:
                 self._send_json({'error': str(e)}, 500)
+        elif path == '/relay':
+            # Relay control: pause, resume, reboot phone
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                action = body.get('action', '')
+
+                if action == 'pause':
+                    ok = publish_mqtt('vw/cmd/pause', 'on')
+                    self._send_json({'ok': bool(ok), 'action': 'pause'})
+
+                elif action == 'resume':
+                    ok = publish_mqtt('vw/cmd/resume', '')
+                    self._send_json({'ok': bool(ok), 'action': 'resume'})
+
+                elif action == 'reboot':
+                    try:
+                        subprocess.run(
+                            ['adb', 'shell', 'setprop', 'sys.powerctl', 'reboot'],
+                            capture_output=True, timeout=10)
+                        self._send_json({'ok': True, 'action': 'reboot'})
+                    except Exception as e:
+                        self._send_json({'ok': False, 'error': str(e)}, 500)
+
+                else:
+                    self._send_json({'error': f'unknown relay action: {action}'}, 400)
+
+            except Exception as e:
+                self._send_json({'error': str(e)}, 500)
+
         elif path == '/twofa':
             # User-supplied 2-step verification code → relay to main process,
             # which types it into the phone during a Google account refresh.
@@ -555,6 +703,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main():
+    _start_status_monitor()
     server = ThreadedHTTPServer(('0.0.0.0', PORT), RemoteHandler)
     print(f"WebRemote: Phone remote viewer on :{PORT}")
     print(f"WebRemote: Screen size: {SCREEN_WIDTH}x{SCREEN_HEIGHT}")
