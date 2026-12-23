@@ -78,7 +78,7 @@ echo "PIF auto-updater: DISABLED (manual via vw/cmd/update_pif)"
 # ── Web Remote Viewer ──
 # Serves phone remote control UI on ingress port (replaces old VNC + file server)
 mkdir -p /share/vw-relay
-python3 /opt/web_remote.py &
+/opt/venv/bin/python3 /opt/web_remote.py &
 echo "Web Remote: Phone viewer on :8099 (ingress)"
 
 # ── Persist boot images from /share/ to /data/ ──
