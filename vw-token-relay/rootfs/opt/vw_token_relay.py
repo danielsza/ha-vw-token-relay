@@ -681,6 +681,13 @@ class VWTokenRelay:
         self._phone_down_notified = False # whether we already sent "phone down" alert
         self._phone_recovery_in_progress = False  # prevent concurrent recovery attempts
 
+        # v1.61.0: Auto-pause on repeated login failures
+        self._auto_paused = False         # True when auto-paused (vs manual maintenance)
+        self._auto_pause_threshold = 10   # consecutive login failures before auto-pause
+        self._auto_pause_notified = False # whether auto-pause notification was sent
+        self._playstore_recovery_attempted = False  # prevent repeated Play Store recovery
+        self._last_auto_pause_time = None  # when auto-pause was last triggered
+
         # Pipeline health tracking (for HA auto-recovery automation)
         self._consecutive_api_failures = 0  # count of consecutive 401/403 from proactive validation
         self._last_successful_api_call = None  # last time proactive validation succeeded
@@ -922,15 +929,24 @@ class VWTokenRelay:
                     self._keepalive_recovering = False
                 self._publish_pipeline_health()
             threading.Thread(target=_do_force_recovery, daemon=True).start()
-        elif cmd == "maintenance":
-            if payload.strip().lower() in ("on", "1", "true", "start", "enable"):
-                self._maintenance.set()
-                log.info("MAINTENANCE: enabled — keepalive/auto-login paused")
-                self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "on", retain=True)
-            else:
+        elif cmd in ("maintenance", "pause", "resume"):
+            # v1.61.0: pause/resume are aliases; resume always clears auto-pause
+            if cmd == "resume" or (cmd in ("maintenance", "pause") and payload.strip().lower() in ("off", "0", "false", "stop", "disable")):
                 self._maintenance.clear()
-                log.info("MAINTENANCE: disabled — normal operation resumed")
+                was_auto = self._auto_paused
+                self._auto_paused = False
+                self._auto_pause_notified = False
+                self._playstore_recovery_attempted = False
+                log.info("MAINTENANCE: disabled — normal operation resumed%s",
+                         " (was auto-paused)" if was_auto else "")
                 self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
+                self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
+            else:
+                self._maintenance.set()
+                self._auto_paused = False  # manual pause, not auto
+                log.info("MAINTENANCE: enabled — keepalive/auto-login paused (manual)")
+                self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "on", retain=True)
+                self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
         elif cmd == "twofa_code":
             code = payload.strip()
             self._twofa_code = code
@@ -10040,6 +10056,15 @@ fi
                 log.info("LOGIN: fresh OIDC grant captured — clearing login-failure "
                          "counter (was %d)", self._consecutive_login_failures)
                 self._consecutive_login_failures = 0
+                # v1.61.0: Clear auto-pause if login recovered
+                if self._auto_paused:
+                    log.info("AUTO_PAUSE: Login recovered — clearing auto-pause")
+                    self._maintenance.clear()
+                    self._auto_paused = False
+                    self._auto_pause_notified = False
+                    self._playstore_recovery_attempted = False
+                    self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
+                    self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
             elif not _granted:
                 log.debug("TOKEN_RESP carried no grant (error/empty) — NOT clearing "
                           "login-failure counter (=%d)", self._consecutive_login_failures)
@@ -10851,10 +10876,12 @@ fi
                 self._consecutive_login_failures += 1  # v1.59.0: repeated failures => possible PI loss
                 log.warning("AUTO-LOGIN: re-login failed — consecutive login failures=%d",
                             self._consecutive_login_failures)
+                self._check_auto_pause()  # v1.61.0
                 return False
         except Exception as e:
             log.error("Auto re-login error: %s", e)
             self._consecutive_login_failures += 1  # v1.59.0: repeated failures => possible PI loss
+            self._check_auto_pause()  # v1.61.0
             return False
 
     def _tokens_are_fresh(self):
@@ -10928,6 +10955,145 @@ fi
         time.sleep(20)
         return self._tokens_are_fresh()
 
+    # ── v1.61.0: Auto-pause & Play Store recovery ───────────────────
+    def _check_playstore_health(self):
+        """Check if Play Store is signed in (needed for PI attestation).
+
+        Returns 'ok', 'signed_out', or 'unknown'.
+        """
+        try:
+            # Check for Google accounts on device — if none, Play Store
+            # isn't signed in, which means GMS can't do PI attestation.
+            r = subprocess.run(
+                ["adb", "shell", "dumpsys", "account"],
+                capture_output=True, text=True, timeout=15,
+            )
+            output = r.stdout or ""
+            # Look for "Account {" lines containing a google.com account
+            if "Account {" in output and "type=com.google" in output:
+                return "ok"
+            elif "Account {" in output:
+                # Accounts exist but no Google account
+                log.warning("PLAYSTORE: No Google account found on device")
+                return "signed_out"
+            else:
+                # No accounts at all, or parse failure
+                log.warning("PLAYSTORE: Cannot determine account status")
+                return "unknown"
+        except Exception as e:
+            log.warning("PLAYSTORE: Health check failed: %s", e)
+            return "unknown"
+
+    def _attempt_playstore_recovery(self):
+        """Try to recover from Play Store sign-out by clearing GMS data + reboot.
+
+        This forces GMS to re-authenticate on next boot, which sometimes
+        re-establishes the Google account session.  Returns True if recovery
+        was attempted (not necessarily successful).
+        """
+        if self._playstore_recovery_attempted:
+            log.info("PLAYSTORE: Recovery already attempted this cycle — skipping")
+            return False
+
+        self._playstore_recovery_attempted = True
+        log.warning("PLAYSTORE: Attempting recovery — clearing GMS data + reboot")
+
+        try:
+            # Clear GMS data
+            subprocess.run(
+                ["adb", "shell", "pm", "clear", "com.google.android.gms"],
+                capture_output=True, text=True, timeout=15,
+            )
+            time.sleep(2)
+
+            # Reboot the phone
+            subprocess.run(
+                ["adb", "shell", "setprop", "sys.powerctl", "reboot"],
+                capture_output=True, text=True, timeout=10,
+            )
+            log.info("PLAYSTORE: Recovery reboot sent — phone will restart")
+            return True
+        except Exception as e:
+            log.error("PLAYSTORE: Recovery failed: %s", e)
+            return False
+
+    def _check_auto_pause(self):
+        """Check if auto-pause should trigger due to consecutive login failures.
+
+        Called after _consecutive_login_failures is incremented.
+        Flow: failures hit threshold → check Play Store → attempt recovery →
+        if recovery fails or already attempted → auto-pause + notify.
+        """
+        if self._maintenance.is_set():
+            return  # already paused (manual or auto)
+
+        if self._consecutive_login_failures < self._auto_pause_threshold:
+            return  # not enough failures yet
+
+        log.warning("AUTO_PAUSE: %d consecutive login failures (threshold=%d) "
+                    "— checking Play Store health",
+                    self._consecutive_login_failures, self._auto_pause_threshold)
+
+        # Step 1: Check Play Store health
+        ps_health = self._check_playstore_health()
+        self.mqttc.publish(
+            f"{MQTT_TOPIC_PREFIX}/playstore_health",
+            ps_health, retain=True,
+        )
+
+        # Step 2: If Play Store looks signed out, try recovery FIRST
+        if ps_health in ("signed_out", "unknown"):
+            if self._attempt_playstore_recovery():
+                # Recovery attempted — wait for reboot, then give the phone
+                # time to come back and GMS to re-auth.  Reset failure counter
+                # so we get a fresh window of attempts after reboot.
+                log.info("AUTO_PAUSE: Play Store recovery initiated — resetting "
+                         "failure counter, waiting for phone reboot")
+                self._consecutive_login_failures = 0
+                return  # don't auto-pause yet, give recovery a chance
+
+        # Step 3: Recovery already tried or Play Store is fine but login
+        # still fails — auto-pause to stop hammering VW's auth server
+        self._maintenance.set()
+        self._auto_paused = True
+        self._last_auto_pause_time = datetime.now()
+        log.error("AUTO_PAUSE: Engaged after %d login failures — relay paused. "
+                  "Play Store status: %s",
+                  self._consecutive_login_failures, ps_health)
+
+        # Publish MQTT status
+        self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "on", retain=True)
+        self.mqttc.publish(
+            f"{MQTT_TOPIC_PREFIX}/auto_paused",
+            json.dumps({
+                "paused": True,
+                "reason": "consecutive_login_failures",
+                "failures": self._consecutive_login_failures,
+                "playstore": ps_health,
+                "since": datetime.now().isoformat(),
+            }),
+            retain=True,
+        )
+
+        # Step 4: Notify user via push notification
+        if not self._auto_pause_notified:
+            self._auto_pause_notified = True
+            msg = (f"VW Token Relay auto-paused after {self._consecutive_login_failures} "
+                   f"consecutive login failures. Play Store: {ps_health}. "
+                   f"Check phone — may need to sign into Play Store. "
+                   f"Send 'resume' via MQTT or web UI to restart.")
+            self.mqttc.publish(
+                f"{MQTT_TOPIC_PREFIX}/notify",
+                json.dumps({
+                    "priority": "critical",
+                    "title": "VW Relay: Auto-Paused",
+                    "message": msg,
+                }),
+            )
+            log.info("AUTO_PAUSE: Push notification sent to user")
+
+        self._publish_pipeline_health()
+
     def _handle_pending_login(self):
         """Give a login screen time to finish, then fill it in.
 
@@ -10967,6 +11133,15 @@ fi
             self._recovery_attempts_since_success = 0
             self._consecutive_api_failures = 0
             self._consecutive_login_failures = 0
+            # v1.61.0: Clear auto-pause on login recovery
+            if self._auto_paused:
+                log.info("AUTO_PAUSE: Login recovered via stale-login handler — clearing auto-pause")
+                self._maintenance.clear()
+                self._auto_paused = False
+                self._auto_pause_notified = False
+                self._playstore_recovery_attempted = False
+                self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
+                self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
         else:
             # Repeated failures here are the signal that PI may be lost
             # (the OIDC token exchange needs a valid PI token).
@@ -10974,6 +11149,7 @@ fi
             log.warning("AUTO-LOGIN: no fresh tokens after re-login "
                         "— consecutive login failures=%d",
                         self._consecutive_login_failures)
+            self._check_auto_pause()  # v1.61.0
         return True
 
     def _token_pipeline_active(self):
@@ -11066,7 +11242,7 @@ fi
             status = "healthy"
 
         if self._maintenance.is_set():
-            status = "maintenance"
+            status = "auto_paused" if self._auto_paused else "maintenance"
 
         health = {
             "status": status,
@@ -11082,6 +11258,8 @@ fi
             ),
             "api_failures": self._consecutive_api_failures,
             "api_age_min": api_age_min,
+            "login_failures": self._consecutive_login_failures,  # v1.61.0
+            "auto_paused": self._auto_paused,                    # v1.61.0
             "recovery_attempts": self._recovery_attempts_since_success,
             "timestamp": now.isoformat(),
         }
@@ -11765,6 +11943,15 @@ fi
                     self._pif_fix_attempts = 0
                     if self._last_token_time:  # not the startup baseline
                         self._consecutive_login_failures = 0
+                        # v1.61.0: Clear auto-pause on PIF health recovery
+                        if self._auto_paused:
+                            log.info("AUTO_PAUSE: Token refreshed — clearing auto-pause")
+                            self._maintenance.clear()
+                            self._auto_paused = False
+                            self._auto_pause_notified = False
+                            self._playstore_recovery_attempted = False
+                            self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/maintenance", "off", retain=True)
+                            self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/auto_paused", "off", retain=True)
                 elif token_age_min > 45 and login_recovering:
                     # App is logged out and auto-login still has a real chance —
                     # not a PI failure.  Suppress the PIF escalation + user alarm.
