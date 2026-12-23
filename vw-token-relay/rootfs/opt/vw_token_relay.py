@@ -12156,36 +12156,41 @@ fi
                         any_actually_expired = True
 
                 if pipeline_active and has_any_token:
-                    # v1.53.12: Only skip force-restart when expired tokens
-                    # are within a short grace window (≤3 min).  Beyond
-                    # that the app failed to refresh — pipeline "activity"
-                    # from stale auth_header echoes is misleading and we
-                    # must restart to get a fresh OIDC exchange.
-                    max_expired_min = 0
+                    # v1.61.4: Vehicle tokens (Atlas, Buzz) refresh on
+                    # ~65-min cycles with ~30-min lifetime, so they are
+                    # routinely expired for ~35 min between refreshes.
+                    # The global OIDC token refreshes every ~30 min.
+                    # As long as the pipeline captured ANY token recently
+                    # (PIPELINE_GRACE_MIN=12), the app is alive and
+                    # refreshing — don't force-restart during normal
+                    # staggered gaps.  Only escalate when the GLOBAL
+                    # token specifically has been expired >5 min (global
+                    # refreshes every ~30 min, so >5 min expired means
+                    # the OIDC exchange itself is broken).
+                    global_expired_min = 0
                     with self._lock:
                         now_exp = datetime.now()
                         if self.global_expiry and now_exp >= self.global_expiry:
-                            max_expired_min = max(max_expired_min,
+                            global_expired_min = (
                                 (now_exp - self.global_expiry).total_seconds() / 60)
-                        for vid, t in self.tokens.items():
-                            if now_exp >= t["expiry"]:
-                                max_expired_min = max(max_expired_min,
-                                    (now_exp - t["expiry"]).total_seconds() / 60)
 
-                    if max_expired_min <= 3:
+                    if global_expired_min <= 5:
+                        # Pipeline is active and global token is fresh or
+                        # only just expired — vehicle tokens are on their
+                        # own staggered schedule, don't interfere.
                         log.info("Token pipeline active — skipping "
                                  "force-restart. Staggered refresh in "
                                  "progress (expired=%s, "
-                                 "max_expired_age=%.1fmin, "
+                                 "global_expired_age=%.1fmin, "
                                  "next cycle in 3 min)",
-                                 any_actually_expired, max_expired_min)
+                                 any_actually_expired, global_expired_min)
                         no_token_count = 0
                         continue
                     else:
-                        log.warning("Pipeline active but token expired "
-                                    "%.1f min ago — NOT skipping "
-                                    "force-restart (app failed to "
-                                    "refresh)", max_expired_min)
+                        log.warning("Pipeline active but GLOBAL token "
+                                    "expired %.1f min ago — NOT skipping "
+                                    "force-restart (OIDC exchange may be "
+                                    "broken)", global_expired_min)
                         # Fall through to force-restart below
 
                 if not any_actually_expired and has_any_token:
