@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261223-v1.61.1-web-relay-controls" > /tmp/.build_marker
+RUN echo "force-rebuild-20261223-v1.61.2-fix-paho-venv" > /tmp/.build_marker
 
 # Pass add-on version into the image so the relay can log it.
 ARG BUILD_VERSION
