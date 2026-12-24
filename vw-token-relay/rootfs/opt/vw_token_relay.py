@@ -689,6 +689,10 @@ class VWTokenRelay:
         self._playstore_signin_attempted = False   # prevent repeated Play Store sign-in
         self._last_auto_pause_time = None  # when auto-pause was last triggered
 
+        # v1.61.5: Starvation recovery + notification
+        self._consecutive_starvation_recoveries = 0  # how many starvation recoveries without fresh tokens
+        self._starvation_notified = False  # whether starvation notification was sent
+
         # Pipeline health tracking (for HA auto-recovery automation)
         self._consecutive_api_failures = 0  # count of consecutive 401/403 from proactive validation
         self._last_successful_api_call = None  # last time proactive validation succeeded
@@ -9713,6 +9717,11 @@ fi
                         if vehicle_id not in self.vehicle_ids:
                             self.vehicle_ids.append(vehicle_id)
                         self._last_token_time = datetime.now()
+                        # v1.61.5: Reset starvation counters on fresh token
+                        if self._consecutive_starvation_recoveries > 0:
+                            log.info("Token captured — clearing starvation recovery state")
+                            self._consecutive_starvation_recoveries = 0
+                            self._starvation_notified = False
                         log.info("Vehicle token updated: %s (full tid=%s, exp %s)",
                                  vehicle_id[:8], vehicle_id, expiry.strftime("%H:%M"))
                 else:
@@ -9720,6 +9729,11 @@ fi
                         self.global_token = token
                         self.global_expiry = expiry
                         self._last_token_time = datetime.now()
+                        # v1.61.5: Reset starvation counters on fresh token
+                        if self._consecutive_starvation_recoveries > 0:
+                            log.info("Token captured — clearing starvation recovery state")
+                            self._consecutive_starvation_recoveries = 0
+                            self._starvation_notified = False
                         log.info("Global token updated (exp %s)", expiry.strftime("%H:%M"))
         except Exception as e:
             log.debug("Token parse error: %s", e)
@@ -12043,13 +12057,15 @@ fi
                         and not self._keepalive_recovering
                         and not self._maintenance.is_set()):
                     ssl_active_now = self._frida_hooks_have_ssl_activity()
+                    self._consecutive_starvation_recoveries += 1
                     log.error(
-                        "KEEPALIVE: CONSUMER STARVATION — every captured "
+                        "KEEPALIVE: CONSUMER STARVATION #%d — every captured "
                         "token expired %.0f min ago (grace=%d, ssl_active=%s). "
                         "App may be emitting auth headers while OIDC refresh "
                         "is stalled, so the pipeline looks active but no VALID "
                         "token is reaching CarConnectivity.  Forcing recovery "
                         "regardless of SSL activity...",
+                        self._consecutive_starvation_recoveries,
                         starved_min, STARVE_GRACE_MIN, ssl_active_now)
                     # Surface it so the HA staleness alert fires too.
                     try:
@@ -12060,12 +12076,63 @@ fi
                                 "reason": "consumer_starvation",
                                 "starved_min": round(starved_min, 1),
                                 "ssl_active": ssl_active_now,
+                                "recovery_attempt": self._consecutive_starvation_recoveries,
                                 "timestamp": datetime.now().isoformat(),
                             }),
                             retain=True,
                         )
                     except Exception as e:
                         log.debug("Starvation health publish failed: %s", e)
+
+                    # ── v1.61.5: Play Store crash recovery ──
+                    # Play Store crash loops block OIDC token exchange,
+                    # causing starvation.  Fix the crash before generic
+                    # recovery so the app can actually get tokens.
+                    playstore_fixed = False
+                    try:
+                        playstore_fixed = self._fix_playstore_crash()
+                    except Exception as e:
+                        log.warning("STARVATION: Play Store crash check failed: %s", e)
+
+                    if playstore_fixed:
+                        # Phone is rebooting — wait for it to come back
+                        log.info("STARVATION: Play Store crash fixed — "
+                                 "waiting for phone reboot (~90s)")
+                        time.sleep(90)
+                        # Wait for ADB to reconnect (up to 2 more minutes)
+                        adb_ok = False
+                        for _adb_wait in range(12):
+                            try:
+                                r = subprocess.run(
+                                    ["adb", "shell", "echo", "ok"],
+                                    capture_output=True, text=True, timeout=5)
+                                if r.returncode == 0 and "ok" in (r.stdout or ""):
+                                    adb_ok = True
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(10)
+                        if adb_ok:
+                            log.info("STARVATION: Phone back — clearing GMS data")
+                            try:
+                                subprocess.run(
+                                    ["adb", "shell", "pm", "clear",
+                                     "com.google.android.gms"],
+                                    capture_output=True, text=True, timeout=15)
+                            except Exception as e:
+                                log.warning("STARVATION: GMS clear failed: %s", e)
+                            time.sleep(5)
+                            # Try Play Store auto sign-in
+                            try:
+                                self._playstore_signin_attempted = False  # reset for this cycle
+                                self._attempt_playstore_signin()
+                            except Exception as e:
+                                log.warning("STARVATION: Play Store sign-in failed: %s", e)
+                            time.sleep(5)
+                        else:
+                            log.warning("STARVATION: Phone didn't come back after reboot")
+
+                    # ── Generic recovery: restart app + Frida ──
                     self._last_recovery_time = datetime.now()
                     try:
                         self._keepalive_recovering = True
@@ -12082,8 +12149,50 @@ fi
                         else:
                             log.error("KEEPALIVE: Starvation recovery failed — "
                                       "will retry after cooldown")
+                            # v1.61.5: Notify user on failed recovery
+                            if not self._starvation_notified:
+                                self._starvation_notified = True
+                                msg = (
+                                    f"VW Token Relay: No OIDC tokens captured "
+                                    f"for {round(starved_min)} min. Recovery "
+                                    f"attempt #{self._consecutive_starvation_recoveries} "
+                                    f"failed. "
+                                    f"{'Play Store crash was fixed but ' if playstore_fixed else ''}"
+                                    f"Frida could not reattach. "
+                                    f"Check phone — may need manual intervention."
+                                )
+                                try:
+                                    self.mqttc.publish(
+                                        f"{MQTT_TOPIC_PREFIX}/notify",
+                                        json.dumps({
+                                            "priority": "normal",
+                                            "title": "VW Relay: Token Starvation",
+                                            "message": msg,
+                                        }),
+                                    )
+                                    log.info("STARVATION: Push notification sent")
+                                except Exception as e:
+                                    log.warning("STARVATION: Notification failed: %s", e)
                     except Exception as e:
                         log.error("KEEPALIVE: Starvation recovery error: %s", e)
+                        # v1.61.5: Also notify on exception
+                        if not self._starvation_notified:
+                            self._starvation_notified = True
+                            try:
+                                self.mqttc.publish(
+                                    f"{MQTT_TOPIC_PREFIX}/notify",
+                                    json.dumps({
+                                        "priority": "normal",
+                                        "title": "VW Relay: Token Starvation",
+                                        "message": (
+                                            f"VW Token Relay: No OIDC tokens for "
+                                            f"{round(starved_min)} min. Recovery "
+                                            f"crashed: {e}. Check phone."
+                                        ),
+                                    }),
+                                )
+                            except Exception:
+                                pass
                     finally:
                         self._keepalive_recovering = False
                     self._publish_pipeline_health()

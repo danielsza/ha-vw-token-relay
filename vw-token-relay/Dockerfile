@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261223-v1.61.4-frida-upgrade-keepalive-fix" > /tmp/.build_marker
+RUN echo "force-rebuild-20261224-v1.61.5-starvation-recovery-notify" > /tmp/.build_marker
 
 # Pass add-on version into the image so the relay can log it.
 ARG BUILD_VERSION
