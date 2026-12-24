@@ -4169,10 +4169,14 @@ img{{max-width:100%;height:auto}}</style></head>
 
                 # ── Dashboard sanity check ──
                 # Verify we're still on the Atlas vehicle dashboard.
-                # Scrolling in previous attempts can accidentally
-                # navigate to Trip stats, charge history, etc.
+                # Recovery gestures (banner dismiss, pull-to-refresh,
+                # scrolling) can accidentally navigate to Trip stats,
+                # charge history, directions/map, etc.
+                # v1.61.6: Check on EVERY attempt (not just attempt>0)
+                # and use force-stop + relaunch instead of unreliable
+                # BACK key to recover from sub-pages.
                 dash_check_xml = self._dump_ui_xml()
-                if dash_check_xml and attempt > 0:
+                if dash_check_xml:
                     # Check for known non-dashboard screens
                     trip_stats = self._find_ui_elements(
                         dash_check_xml, text="Trip stats")
@@ -4181,35 +4185,54 @@ img{{max-width:100%;height:auto}}</style></head>
                         resource_id="fuelEconomyButton")
                     charge_hist = self._find_ui_elements(
                         dash_check_xml, text="Charge history")
-                    if trip_stats or fuel_btn or charge_hist:
+                    # v1.61.6: Also detect directions/map/navigation
+                    directions = self._find_ui_elements(
+                        dash_check_xml, text="Directions")
+                    navigate_el = self._find_ui_elements(
+                        dash_check_xml, text="Navigate")
+                    route_el = self._find_ui_elements(
+                        dash_check_xml, text="Route")
+                    if (trip_stats or fuel_btn or charge_hist
+                            or directions or navigate_el or route_el):
                         page_name = ("Trip stats" if trip_stats
+                                     else "Directions/Map"
+                                     if (directions or navigate_el
+                                         or route_el)
                                      else "Charge history"
                                      if charge_hist else "sub-page")
                         log.warning("UI_RST: Navigated away to %s — "
-                                    "going back to dashboard "
+                                    "force-restarting VW app "
                                     "(attempt %d)", page_name, attempt)
+                        # v1.61.6: Force-stop + relaunch clears the
+                        # navigation stack reliably (BACK key often
+                        # fails or goes to launcher instead)
                         subprocess.run(
-                            ["adb", "shell", "su", "-c",
-                             "input keyevent BACK"],
+                            ["adb", "shell", "am", "force-stop",
+                             VW_PACKAGE],
                             capture_output=True, timeout=10)
                         time.sleep(3)
-                        # Verify we're back on dashboard
+                        subprocess.run(
+                            ["adb", "shell", "am", "start", "-n",
+                             f"{VW_PACKAGE}/com.vw.myVW.activities."
+                             "MainActivity"],
+                            capture_output=True, timeout=15)
+                        time.sleep(8)
+                        self._dismiss_system_dialogs()
+                        self._dismiss_vw_alert_dialogs()
+                        # Re-dump to verify we're back on dashboard
                         back_xml = self._dump_ui_xml()
                         if back_xml:
                             vn = self._find_ui_elements(
                                 back_xml,
                                 resource_id="vehicleNameTextView")
                             if vn:
-                                log.info("UI_RST: Back on dashboard: "
-                                         "%s", vn[0][3].get("text", ""))
+                                log.info("UI_RST: Back on dashboard "
+                                         "after force-restart: %s",
+                                         vn[0][3].get("text", ""))
                             else:
-                                # Still not on dashboard — press back
-                                # again (might be nested)
-                                subprocess.run(
-                                    ["adb", "shell", "su", "-c",
-                                     "input keyevent BACK"],
-                                    capture_output=True, timeout=10)
-                                time.sleep(3)
+                                log.warning("UI_RST: Still not on "
+                                            "dashboard after "
+                                            "force-restart")
                     else:
                         # Verify correct vehicle (not ID. Buzz)
                         # v1.52.2: Use ICE content check too
@@ -4451,6 +4474,43 @@ img{{max-width:100%;height:auto}}</style></head>
                     time.sleep(8)
                     rec_xml = self._dump_ui_xml()
                     if rec_xml:
+                        # v1.61.6: Check if pull-to-refresh or banner
+                        # dismiss accidentally navigated to Trip stats
+                        # or Directions/Map
+                        ts_chk = self._find_ui_elements(
+                            rec_xml, text="Trip stats")
+                        dir_chk = self._find_ui_elements(
+                            rec_xml, text="Directions")
+                        nav_chk = self._find_ui_elements(
+                            rec_xml, text="Navigate")
+                        rt_chk = self._find_ui_elements(
+                            rec_xml, text="Route")
+                        fb_chk = self._find_ui_elements(
+                            rec_xml,
+                            resource_id="fuelEconomyButton")
+                        if (ts_chk or dir_chk or nav_chk
+                                or rt_chk or fb_chk):
+                            sub = ("Trip stats" if ts_chk
+                                   else "Directions/Map"
+                                   if (dir_chk or nav_chk or rt_chk)
+                                   else "sub-page")
+                            log.warning(
+                                "UI_RST: Recovery gesture landed on "
+                                "%s — force-restarting VW app", sub)
+                            subprocess.run(
+                                ["adb", "shell", "am", "force-stop",
+                                 VW_PACKAGE],
+                                capture_output=True, timeout=10)
+                            time.sleep(3)
+                            subprocess.run(
+                                ["adb", "shell", "am", "start", "-n",
+                                 f"{VW_PACKAGE}/com.vw.myVW."
+                                 "activities.MainActivity"],
+                                capture_output=True, timeout=15)
+                            time.sleep(8)
+                            self._dismiss_system_dialogs()
+                            self._dismiss_vw_alert_dialogs()
+                            continue  # retry from top of loop
                         for rid in search_rids:
                             rs = self._find_ui_elements(
                                 rec_xml, resource_id=rid)
