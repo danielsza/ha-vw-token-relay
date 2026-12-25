@@ -2281,6 +2281,11 @@ img{{max-width:100%;height:auto}}</style></head>
         log.info("SPIN: Got carnetVehicleToken (%d chars) via %s", len(token), tsp)
         return token, None
 
+    # Cooldown tracking for climate commands — prevents rapid-fire
+    # duplicate calls that trigger VW's EV_THRESHOLD_EXCEEDED (403).
+    _climate_last_sent = {}   # vid → timestamp of last successful POST
+    _climate_cooldown = 300   # 5 minutes between climate commands per vehicle
+
     def _api_climate(self, vehicle_id, start=True):
         """Send climate start/stop command with SPIN authentication.
 
@@ -2299,6 +2304,22 @@ img{{max-width:100%;height:auto}}</style></head>
 
         log.info("═══ CLIMATE %s ═══ vehicle=%s", action.upper(), vid[:16])
 
+        # ── Cooldown check — prevent rapid-fire duplicate commands ──
+        now = time.time()
+        last = self._climate_last_sent.get(vid, 0)
+        if now - last < self._climate_cooldown:
+            remaining = int(self._climate_cooldown - (now - last))
+            log.warning("CLIMATE: Skipping — previous command sent %ds ago "
+                        "(cooldown %ds, %ds remaining)",
+                        int(now - last), self._climate_cooldown, remaining)
+            self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/error",
+                json.dumps({"error": "climate_cooldown",
+                            "action": action,
+                            "remaining_seconds": remaining,
+                            "message": f"Previous climate command sent {int(now - last)}s ago. "
+                                       f"Try again in {remaining}s."}))
+            return
+
         # ── Acquire SPIN token (EV vehicles use WCT) ──
         spin_token, spin_err = self._get_spin_token(vid, tsp="WCT")
         if spin_token is None:
@@ -2315,6 +2336,10 @@ img{{max-width:100%;height:auto}}</style></head>
                                                      body=b"",
                                                      bearer_token=spin_token)
         if result is not None:
+            # Mark cooldown BEFORE publishing so duplicate commands
+            # arriving while we poll are rejected immediately.
+            self._climate_last_sent[vid] = time.time()
+
             self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/response/climate", result)
             log.info("CLIMATE %s success: %s", action.upper(), result[:200])
 
@@ -2357,9 +2382,21 @@ img{{max-width:100%;height:auto}}</style></head>
             except Exception as e:
                 log.warning("CLIMATE: Polling error (command was sent): %s", e)
         else:
-            log.error("Climate %s failed: %s", action, err)
+            err_code = err.get("code", 0) if isinstance(err, dict) else 0
+            err_body = err.get("body", "") if isinstance(err, dict) else ""
+
+            # If VW says a previous request is still in progress,
+            # set the cooldown — retrying immediately won't help.
+            if err_code == 403 and "THRESHOLD_EXCEEDED" in str(err_body):
+                self._climate_last_sent[vid] = time.time()
+                log.warning("CLIMATE: VW says previous request in progress "
+                            "(EV_THRESHOLD_EXCEEDED) — cooldown set for %ds",
+                            self._climate_cooldown)
+            else:
+                log.error("Climate %s failed: %s", action, err)
+
             self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/error",
-                json.dumps({"error": f"climate_{err.get('code','?')}", "action": action}))
+                json.dumps({"error": f"climate_{err_code}", "action": action}))
 
     # ── Remote Start (ICE vehicles) ──────────────────────────────────
     @staticmethod
