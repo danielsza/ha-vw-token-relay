@@ -790,6 +790,19 @@ print('Saved /data/stock_boot.img',flush=True)
 # and waits for ADB to come back — all synchronously so that
 # frida-server is never started on a phone that still needs a reboot.
 ensure_pif_installed() {
+    # APatch hides root in the kernel: the phone passes Play Integrity with
+    # its own identity and must NOT get a PIF module. (A leftover one has
+    # crashed Play Store and the Play Integrity process on every start.)
+    if adb shell "su -c 'test -d /data/adb/ap'" 2>/dev/null; then
+        echo "PIF: APatch phone — no PIF module needed, skipping install"
+        if adb shell "su -c 'test -d /data/adb/modules/playintegrityfix && test ! -f /data/adb/modules/playintegrityfix/disable'" 2>/dev/null || \
+           adb shell "su -c 'test -d /data/adb/modules/playintegrityfork && test ! -f /data/adb/modules/playintegrityfork/disable'" 2>/dev/null; then
+            echo "PIF: WARNING — a PIF module is still enabled on this APatch phone."
+            echo "PIF: WARNING — disable it (touch /data/adb/modules/<id>/disable as root) and reboot."
+        fi
+        return 0
+    fi
+
     if adb shell "su -c 'test -d /data/adb/modules/tricky_store'" 2>/dev/null || \
        adb shell "su -c 'test -d /data/adb/modules/playintegrityfix'" 2>/dev/null || \
        adb shell "su -c 'test -d /data/adb/modules/playintegrityfork'" 2>/dev/null; then
