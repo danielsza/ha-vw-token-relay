@@ -674,6 +674,7 @@ class VWTokenRelay:
         # Silent-detach recovery tracking
         self._last_recovery_time = None   # prevents recovery storm on slow phone
         self._keepalive_recovering = False  # set during keepalive recovery to suppress _on_detached reattach loop
+        self._starvation_recovery_active = False  # lets starvation handler bypass maintenance check in _wake_app_full_restart
         self._prev_frida_diag = None      # previous rehook() diag snapshot for delta comparison
 
         # Phone health tracking
@@ -6586,6 +6587,14 @@ img{{max-width:100%;height:auto}}</style></head>
         """Full force-stop + relaunch cycle. Called if light wake didn't
         produce vehicle-scoped tokens. Gives the app more time to render
         before Frida re-attach."""
+        # Respect maintenance/pause — don't touch the phone when paused,
+        # UNLESS called from starvation recovery (which manages its own
+        # maintenance state).
+        if (self._maintenance.is_set()
+                and not getattr(self, '_starvation_recovery_active', False)):
+            log.info("WAKE: maintenance mode active — skipping full restart")
+            return
+
         if not self._adb_check():
             log.error("WAKE: Cannot wake app — ADB not connected")
             return
@@ -12093,6 +12102,10 @@ fi
                     detach_threshold = 8
 
                 if silent_detach_age > detach_threshold and recovery_cooldown_ok:
+                    # Re-check maintenance — may have been set during this cycle
+                    if self._maintenance.is_set():
+                        log.info("KEEPALIVE: maintenance mode active — skipping silent-detach recovery")
+                        continue
                     log.warning(
                         "KEEPALIVE: Frida session alive but no fresh token "
                         "in %.0f min (threshold=%.0f, direct_refresh=%s, ssl_active=%s) "
@@ -12251,6 +12264,7 @@ fi
                     self._last_recovery_time = datetime.now()
                     try:
                         self._keepalive_recovering = True
+                        self._starvation_recovery_active = True  # let _wake_app_full_restart bypass maintenance check
                         self.session = None
                         self.script = None
                         self._prev_frida_diag = None  # reset diag on recovery
@@ -12310,6 +12324,7 @@ fi
                                 pass
                     finally:
                         self._keepalive_recovering = False
+                        self._starvation_recovery_active = False
                     self._publish_pipeline_health()
                     continue
 
@@ -12345,6 +12360,10 @@ fi
                     continue
 
             if needs_refresh or not has_any_token:
+                # Re-check maintenance — may have been set mid-cycle
+                if self._maintenance.is_set():
+                    log.info("KEEPALIVE: maintenance mode active — skipping token refresh")
+                    continue
                 # ── Step 1: wake the running app (~30s) ──
                 log.info("Tokens expiring/missing, waking app for refresh...")
                 self._rehook_frida()
@@ -12429,6 +12448,10 @@ fi
                     continue
 
                 # ── Step 2: force-restart the app + reattach Frida (~35s) ──
+                # Re-check maintenance — pause may have been set during Step 1
+                if self._maintenance.is_set():
+                    log.info("KEEPALIVE: maintenance mode active — skipping force-restart")
+                    continue
                 no_token_count += 1
                 log.warning("No fresh tokens after wake — force-restarting "
                             "VW app + reattaching Frida (attempt %d)",
@@ -12457,6 +12480,9 @@ fi
                     continue
 
                 # ── Step 3: wait 2 min, try once more (~2.5 min) ──
+                if self._maintenance.is_set():
+                    log.info("KEEPALIVE: maintenance mode active — skipping retry")
+                    continue
                 log.warning("Still no tokens — waiting 2 min then retrying")
                 time.sleep(120)
                 self._rehook_frida()
