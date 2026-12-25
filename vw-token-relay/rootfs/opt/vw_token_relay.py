@@ -901,7 +901,11 @@ class VWTokenRelay:
         elif cmd == "explore_menu":
             threading.Thread(target=self._explore_options_menu, daemon=True).start()
         elif cmd == "update_pif":
-            threading.Thread(target=self._update_pif, daemon=True).start()
+            # Payload "force" runs the updater even when no PIF module is active.
+            threading.Thread(
+                target=self._update_pif,
+                kwargs={"force": payload.strip().lower() == "force"},
+                daemon=True).start()
         elif cmd == "clear_data":
             threading.Thread(target=self._clear_app_data, daemon=True).start()
         elif cmd == "auto_login":
@@ -2086,8 +2090,10 @@ img{{max-width:100%;height:auto}}</style></head>
         self._pif_fix_attempts += 1
         log.info("PIF FIX: Starting PIF update + reboot (attempt #%d)...", self._pif_fix_attempts)
 
-        # Run PIF update synchronously (includes reboot + wait for phone)
-        self._update_pif()
+        # Run PIF update synchronously (includes reboot + wait for phone).
+        # Skipped on phones with no enabled PIF module (e.g. APatch).
+        if not self._update_pif():
+            log.info("PIF FIX: No PIF module to update — re-waking the app and retrying instead")
 
         # Wait for fresh tokens (app needs to relaunch after reboot)
         log.info("PIF FIX: Waiting for fresh tokens after reboot...")
@@ -2284,8 +2290,74 @@ img{{max-width:100%;height:auto}}</style></head>
 
     # Cooldown tracking for climate commands — prevents rapid-fire
     # duplicate calls that trigger VW's EV_THRESHOLD_EXCEEDED (403).
-    _climate_last_sent = {}   # vid → timestamp of last successful POST
-    _climate_cooldown = 300   # 5 minutes between climate commands per vehicle
+    # Keyed by (vid, action) so a stop is never blocked by a recent start.
+    # The entry is dropped again when the command ends without the car
+    # accepting it, so a caller's retry is a real retry.
+    _climate_last_sent = {}   # (vid, action) → timestamp of last accepted POST
+    _climate_cooldown = 300   # 5 minutes between identical climate commands
+
+    # Statuses that end a climate command.  Only these are published to
+    # vw/<vid8>/climate; everything else goes to vw/<vid8>/climate/progress.
+    _CLIMATE_FINAL_STATUSES = ("ACKNOWLEDGED", "COMPLETED")
+    # Outcomes VW reports when the car took the command.  A started climate
+    # comes back as COMPLETED/SUCCESS; ACCEPTED is the acknowledged form.
+    _CLIMATE_OK_OUTCOMES = ("SUCCESS", "ACCEPTED")
+
+    def _poll_climate_result(self, vid, action, correlation_id, spin_token,
+                             attempts=12, interval=10):
+        """Poll VW for the outcome of a climate command and publish it.
+
+        Returns True when the car accepted the command, False otherwise.
+
+        Only the FINAL result is published to vw/<vid8>/climate: the status
+        VW reports once the command is ACKNOWLEDGED/COMPLETED, or TIMEOUT when
+        polling runs out.  Home Assistant scripts wait on that topic, and an
+        MQTT wait there ends on any message unless it is filtered — the
+        "pending" and in-progress messages this used to publish on the same
+        topic ended those waits within seconds, so a three-attempt retry
+        finished in about a minute and reported failure while the command was
+        still running.  Progress now goes to vw/<vid8>/climate/progress.
+        """
+        topic_final = f"{MQTT_TOPIC_PREFIX}/{vid[:8]}/climate"
+        topic_progress = f"{topic_final}/progress"
+        base = {"action": action, "correlationId": correlation_id}
+
+        log.info("CLIMATE: Polling for result (correlationId=%s)...", correlation_id)
+        self.mqttc.publish(topic_progress,
+                           json.dumps({"status": "pending", **base}), retain=False)
+
+        poll_url = f"{BASE_URL}/history/v1/vehicle/{vid}/correlationId/{correlation_id}/ro/"
+        for attempt in range(attempts):  # 12 x 10s = up to 2 minutes
+            time.sleep(interval)
+            poll_result, poll_err = self._api_request_with_token(
+                "GET", poll_url, bearer_token=spin_token)
+            if poll_result is None:
+                code = poll_err.get("code", 0) if isinstance(poll_err, dict) else 0
+                if code != 404:
+                    log.error("CLIMATE poll %d failed: %s", attempt + 1, poll_err)
+                continue
+
+            poll_data = json.loads(poll_result)
+            status_str = poll_data.get("data", {}).get("responseStatusString", "")
+            outcome_str = poll_data.get("data", {}).get("responseOutcomeString", "")
+            log.info("CLIMATE poll %d: status=%s outcome=%s",
+                     attempt + 1, status_str, outcome_str)
+            payload = json.dumps({"status": status_str, "outcome": outcome_str,
+                                  **base, "attempt": attempt + 1})
+            if status_str in self._CLIMATE_FINAL_STATUSES:
+                self.mqttc.publish(topic_final, payload, retain=False)
+                if outcome_str.upper() in self._CLIMATE_OK_OUTCOMES:
+                    log.info("═══ CLIMATE %s SUCCESS (%s) ═══", action.upper(), outcome_str)
+                    return True
+                log.warning("═══ CLIMATE %s RESULT: %s ═══", action.upper(), outcome_str)
+                return False
+            self.mqttc.publish(topic_progress, payload, retain=False)
+
+        log.warning("CLIMATE: Polling timed out after %d attempts", attempts)
+        self.mqttc.publish(topic_final,
+                           json.dumps({"status": "TIMEOUT", "outcome": "",
+                                       **base, "attempt": attempts}), retain=False)
+        return False
 
     def _api_climate(self, vehicle_id, start=True):
         """Send climate start/stop command with SPIN authentication.
@@ -2306,8 +2378,9 @@ img{{max-width:100%;height:auto}}</style></head>
         log.info("═══ CLIMATE %s ═══ vehicle=%s", action.upper(), vid[:16])
 
         # ── Cooldown check — prevent rapid-fire duplicate commands ──
+        cooldown_key = (vid, action)
         now = time.time()
-        last = self._climate_last_sent.get(vid, 0)
+        last = self._climate_last_sent.get(cooldown_key, 0)
         if now - last < self._climate_cooldown:
             remaining = int(self._climate_cooldown - (now - last))
             log.warning("CLIMATE: Skipping — previous command sent %ds ago "
@@ -2339,7 +2412,7 @@ img{{max-width:100%;height:auto}}</style></head>
         if result is not None:
             # Mark cooldown BEFORE publishing so duplicate commands
             # arriving while we poll are rejected immediately.
-            self._climate_last_sent[vid] = time.time()
+            self._climate_last_sent[cooldown_key] = time.time()
 
             self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/response/climate", result)
             log.info("CLIMATE %s success: %s", action.upper(), result[:200])
@@ -2349,37 +2422,13 @@ img{{max-width:100%;height:auto}}</style></head>
                 resp_data = json.loads(result)
                 correlation_id = resp_data.get("data", {}).get("correlationId") or resp_data.get("correlationId")
                 if correlation_id:
-                    log.info("CLIMATE: Polling for result (correlationId=%s)...", correlation_id)
-                    self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/{vid[:8]}/climate",
-                        json.dumps({"status": "pending", "action": action,
-                                    "correlationId": correlation_id}), retain=False)
-
-                    poll_url = f"{BASE_URL}/history/v1/vehicle/{vid}/correlationId/{correlation_id}/ro/"
-                    for attempt in range(12):  # Up to 2 minutes
-                        time.sleep(10)
-                        poll_result, poll_err = self._api_request_with_token(
-                            "GET", poll_url, bearer_token=spin_token)
-                        if poll_result is not None:
-                            poll_data = json.loads(poll_result)
-                            status_str = poll_data.get("data", {}).get("responseStatusString", "")
-                            outcome_str = poll_data.get("data", {}).get("responseOutcomeString", "")
-                            log.info("CLIMATE poll %d: status=%s outcome=%s",
-                                     attempt + 1, status_str, outcome_str)
-                            self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/{vid[:8]}/climate",
-                                json.dumps({"status": status_str, "outcome": outcome_str,
-                                            "action": action, "correlationId": correlation_id,
-                                            "attempt": attempt + 1}), retain=False)
-                            if status_str in ("ACKNOWLEDGED", "COMPLETED"):
-                                if outcome_str == "ACCEPTED":
-                                    log.info("═══ CLIMATE %s SUCCESS ═══", action.upper())
-                                else:
-                                    log.warning("═══ CLIMATE %s RESULT: %s ═══", action.upper(), outcome_str)
-                                return
-                        else:
-                            code = poll_err.get("code", 0) if isinstance(poll_err, dict) else 0
-                            if code != 404:
-                                log.error("CLIMATE poll %d failed: %s", attempt + 1, poll_err)
-                            log.warning("CLIMATE: Polling timed out after 12 attempts")
+                    accepted = self._poll_climate_result(
+                        vid, action, correlation_id, spin_token)
+                    if not accepted:
+                        # The car did not take the command (or never answered):
+                        # let the caller's next attempt through instead of
+                        # swallowing it for the rest of the cooldown.
+                        self._climate_last_sent.pop(cooldown_key, None)
             except Exception as e:
                 log.warning("CLIMATE: Polling error (command was sent): %s", e)
         else:
@@ -2389,7 +2438,7 @@ img{{max-width:100%;height:auto}}</style></head>
             # If VW says a previous request is still in progress,
             # set the cooldown — retrying immediately won't help.
             if err_code == 403 and "THRESHOLD_EXCEEDED" in str(err_body):
-                self._climate_last_sent[vid] = time.time()
+                self._climate_last_sent[cooldown_key] = time.time()
                 log.warning("CLIMATE: VW says previous request in progress "
                             "(EV_THRESHOLD_EXCEEDED) — cooldown set for %ds",
                             self._climate_cooldown)
@@ -9305,20 +9354,47 @@ img{{max-width:100%;height:auto}}</style></head>
             json.dumps({"status": "2fa_submitted"}))
         return code
 
-    def _update_pif(self):
-        """Run the Play Integrity fingerprint updater script."""
+    def _update_pif(self, force=False):
+        """Run the Play Integrity fingerprint updater script.
+
+        Returns True when the updater ran, False when it was skipped.
+
+        v1.61.10: Skipped unless a PIF module is installed AND enabled on a
+        Magisk/KernelSU phone.  On the APatch setup the phone attests with its
+        own identity and no PIF module is used, but this used to run anyway
+        whenever tokens went stale: it found a leftover (unused) PIF module,
+        ran its fingerprint script, and that re-created /data/adb/pif.prop.
+        With that file back, the leftover module's hooks crashed Play Store
+        and the Play Integrity process on every start, so VW logins failed
+        and the "fix" kept re-triggering itself.
+        """
+        if not force and not self._pif_update_applicable():
+            log.info("PIF update skipped — no enabled PIF module to refresh "
+                     "(APatch / own-identity setup). Send 'force' to "
+                     "%s/cmd/update_pif to override.", MQTT_TOPIC_PREFIX)
+            self.mqttc.publish(
+                f"{MQTT_TOPIC_PREFIX}/pif_update",
+                json.dumps({"status": "skipped", "reason": "pif_not_active"}),
+            )
+            return False
         log.info("Running PIF fingerprint updater...")
         try:
+            cmd = ["sh", "/opt/update_pif.sh", "--reboot"]
+            if force:
+                cmd.append("--force")
             result = subprocess.run(
-                ["sh", "/opt/update_pif.sh", "--reboot"],
-                capture_output=True, text=True, timeout=300,
+                cmd, capture_output=True, text=True, timeout=300,
             )
             for line in result.stdout.splitlines():
                 log.info(line)
             if result.stderr:
                 for line in result.stderr.splitlines():
                     log.warning("PIF stderr: %s", line)
-            status = "success" if result.returncode == 0 else "failed"
+            if result.returncode == 3:
+                # update_pif.sh: nothing to update on this phone
+                status = "skipped"
+            else:
+                status = "success" if result.returncode == 0 else "failed"
             self.mqttc.publish(
                 f"{MQTT_TOPIC_PREFIX}/pif_update",
                 json.dumps({"status": status, "output": result.stdout[-500:]}),
@@ -9334,6 +9410,7 @@ img{{max-width:100%;height:auto}}</style></head>
                     self._run_prop_unify(persist=True)
                 except Exception as e:
                     log.warning("PIF UPDATE: prop_unify after PIF update failed: %s", e)
+            return status != "skipped"
         except subprocess.TimeoutExpired:
             log.error("PIF update timed out")
             self.mqttc.publish(
@@ -9342,6 +9419,68 @@ img{{max-width:100%;height:auto}}</style></head>
             )
         except Exception as e:
             log.error("PIF update error: %s", e)
+        return True
+
+    # ── Root module state ────────────────────────────────────────────
+    # Modules that update_pif.sh knows how to refresh.
+    _PIF_MODULE_IDS = ("playintegrityfix", "playintegrityfork", "tricky_store")
+
+    def _module_state(self, module_id):
+        """Return 'enabled', 'disabled' or 'absent' for a root module.
+
+        A module directory that carries a ``disable`` or ``remove`` marker is
+        not loaded at boot, so it counts as disabled even though its files are
+        still on the phone.
+        """
+        base = f"/data/adb/modules/{module_id}"
+        try:
+            r = subprocess.run(
+                ["adb", "shell", "su", "-c",
+                 f"ls {base}/module.prop {base}/disable {base}/remove 2>/dev/null"],
+                capture_output=True, text=True, timeout=5)
+        except Exception:
+            return "absent"
+        found = r.stdout.split()
+        if f"{base}/module.prop" not in found:
+            return "absent"
+        if f"{base}/disable" in found or f"{base}/remove" in found:
+            return "disabled"
+        return "enabled"
+
+    def _pif_update_applicable(self):
+        """True when the PIF fingerprint updater has something to update.
+
+        That needs a Magisk/KernelSU phone with a PIF module installed and
+        enabled.  On APatch the phone uses its own identity: the updater must
+        not run there (see _update_pif).
+        """
+        if self._detect_root_method() == "apatch":
+            self._warn_leftover_pif_modules()
+            return False
+        return any(self._module_state(m) == "enabled"
+                   for m in self._PIF_MODULE_IDS)
+
+    def _warn_leftover_pif_modules(self):
+        """Warn (at most every 6 h) about PIF modules enabled under APatch.
+
+        APatch still loads whatever is in /data/adb/modules, so a PIF module
+        left over from an earlier Magisk install keeps hooking Play Store and
+        the Play Integrity process.  That has crashed both on start and broken
+        VW logins, so it is worth a loud line in the log.
+        """
+        last = getattr(self, "_leftover_pif_warned_at", None)
+        if last is not None and (datetime.now() - last).total_seconds() < 6 * 3600:
+            return
+        self._leftover_pif_warned_at = datetime.now()
+        leftover = [m for m in self._PIF_MODULE_IDS
+                    if self._module_state(m) == "enabled"]
+        if leftover:
+            log.warning(
+                "LEFTOVER MODULE: %s enabled on an APatch phone. APatch needs "
+                "no PIF module, and a leftover one can crash Play Store and "
+                "Play Integrity (VW login then fails). Disable it with "
+                "'touch /data/adb/modules/<id>/disable' as root, then reboot "
+                "the phone.", ", ".join(leftover))
 
     # ── Root method detection ────────────────────────────────────────
     def _detect_root_method(self):
@@ -9387,27 +9526,13 @@ img{{max-width:100%;height:auto}}</style></head>
         if root == "apatch":
             log.debug("PROP_UNIFY: APatch detected — PIF not active (kernel-level hiding)")
             return False
-        # For Magisk/KernelSU, check if a PIF module is actually installed
-        try:
-            r = subprocess.run(
-                ["adb", "shell", "su", "-c",
-                 "ls /data/adb/modules/playintegrityfix/module.prop 2>/dev/null && echo PIF_FOUND || echo PIF_MISSING"],
-                capture_output=True, text=True, timeout=5)
-            if "PIF_FOUND" in r.stdout:
+        # For Magisk/KernelSU, check if a PIF module (or TrickyStore PIF) is
+        # actually installed — and enabled: a module with a disable/remove
+        # marker is not loaded, so its pif.prop is as stale as a missing one.
+        for module_id in ("playintegrityfix", "tricky_store"):
+            if self._module_state(module_id) == "enabled":
                 return True
-        except Exception:
-            pass
-        # Also check for TrickyStore PIF
-        try:
-            r = subprocess.run(
-                ["adb", "shell", "su", "-c",
-                 "ls /data/adb/modules/tricky_store/module.prop 2>/dev/null && echo TS_FOUND || echo TS_MISSING"],
-                capture_output=True, text=True, timeout=5)
-            if "TS_FOUND" in r.stdout:
-                return True
-        except Exception:
-            pass
-        log.debug("PROP_UNIFY: No PIF module installed — pif.prop is stale")
+        log.debug("PROP_UNIFY: No enabled PIF module — pif.prop is stale")
         return False
 
     # ── Prop Unify — close device identity mismatch ─────────────────

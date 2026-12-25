@@ -27,7 +27,9 @@ def _relay(login_age_s, expiry_offset_min, fresh_after_login=False):
         _tokens_are_fresh=lambda: fresh_after_login,
         _consecutive_login_failures=2,
         _consecutive_api_failures=0,
-        _recovery_attempts_since_success=0)
+        _recovery_attempts_since_success=0,
+        _auto_paused=False,
+        _check_auto_pause=lambda: None)
     return ns["_handle_pending_login"], relay, calls
 
 

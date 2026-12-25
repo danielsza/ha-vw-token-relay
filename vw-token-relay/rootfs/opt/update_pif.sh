@@ -4,13 +4,18 @@
 # to generate a fresh fingerprint, or downloads one from known sources.
 # Called by entrypoint.sh (hourly) and vw_token_relay.py (MQTT command).
 #
-# Usage: update_pif.sh [--reboot]
+# Usage: update_pif.sh [--reboot] [--force]
 #   --reboot  Reboot the phone after updating (needed for Zygisk reload)
+#   --force   Run even on an APatch phone (which normally has nothing to update)
+#
+# Exit codes: 0 updated, 1 failed, 3 nothing to update on this phone.
 
 REBOOT_FLAG=""
+FORCE_FLAG=""
 for arg in "$@"; do
     case "$arg" in
         --reboot) REBOOT_FLAG=1 ;;
+        --force)  FORCE_FLAG=1 ;;
     esac
 done
 
@@ -22,12 +27,30 @@ if ! adb devices 2>/dev/null | grep -q "device$"; then
     exit 1
 fi
 
+# A module that carries a "disable" or "remove" marker is not loaded at boot.
+# Treat it as absent: refreshing its fingerprint does nothing useful.
+module_enabled() {
+    adb shell "su -c 'test -d $1 && test ! -f $1/disable && test ! -f $1/remove'" 2>/dev/null
+}
+
+# ── APatch: nothing to update ──
+# APatch hides root in the kernel, so the phone passes Play Integrity with its
+# own identity and no PIF module is used. Never run a module's fingerprint
+# script here: a PIF module left over from an earlier Magisk install is still
+# loaded by APatch, and re-creating its /data/adb/pif.prop made its hooks
+# crash Play Store and the Play Integrity process on every start.
+if [ -z "$FORCE_FLAG" ] && adb shell "su -c 'test -d /data/adb/ap'" 2>/dev/null; then
+    echo "PIF: APatch phone — uses its own identity, no fingerprint to update (--force to override)"
+    exit 3
+fi
+
 # ── AlwaysStrong (installs as module id "tricky_store") ──
 # Handled on its own: it keeps the fingerprint in four files, and the system
 # props must match it or VW rejects the login. No reboot is needed (killpi.sh
 # reloads it), which also avoids leaving the phone at its lock-screen PIN.
 # "autopif4.sh -m" keeps the current Pixel model while it is still in beta.
-if adb shell "su -c 'test -f /data/adb/modules/tricky_store/autopif4.sh'" 2>/dev/null; then
+if module_enabled /data/adb/modules/tricky_store && \
+   adb shell "su -c 'test -f /data/adb/modules/tricky_store/autopif4.sh'" 2>/dev/null; then
     echo "PIF: Found AlwaysStrong"
 
     # Runs on the phone as root; sent base64-encoded to avoid quoting problems
@@ -83,7 +106,7 @@ PIF_VARIANT=""
 AUTOPIF_SCRIPT=""
 
 # Check playintegrityfix (KOWX712 / chiteroman)
-if adb shell "su -c 'test -d /data/adb/modules/playintegrityfix'" 2>/dev/null; then
+if module_enabled /data/adb/modules/playintegrityfix; then
     PIF_DIR="/data/adb/modules/playintegrityfix"
     MODULE_PROP=$(adb shell "su -c 'cat ${PIF_DIR}/module.prop'" 2>/dev/null || echo "")
     if echo "$MODULE_PROP" | grep -qi 'KOWX712'; then
@@ -101,15 +124,15 @@ if adb shell "su -c 'test -d /data/adb/modules/playintegrityfix'" 2>/dev/null; t
         fi
     fi
 # Check playintegrityfork (osm0sis fork name)
-elif adb shell "su -c 'test -d /data/adb/modules/playintegrityfork'" 2>/dev/null; then
+elif module_enabled /data/adb/modules/playintegrityfork; then
     PIF_DIR="/data/adb/modules/playintegrityfork"
     PIF_VARIANT="osm0sis"
     AUTOPIF_SCRIPT=$(adb shell "su -c 'ls ${PIF_DIR}/autopif[0-9]*.sh 2>/dev/null | sort -V -r | head -1'" 2>/dev/null | tr -d '\r\n')
 fi
 
 if [ -z "$PIF_DIR" ]; then
-    echo "PIF: No Play Integrity Fix module found on phone!"
-    exit 1
+    echo "PIF: No enabled Play Integrity Fix module on the phone — nothing to update"
+    exit 3
 fi
 
 echo "PIF: Found module at ${PIF_DIR} (variant: ${PIF_VARIANT})"
