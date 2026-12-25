@@ -972,6 +972,11 @@ ensure_phone_ready() {
     # Keep screen on while plugged in (developer setting)
     adb shell "settings put global stay_on_while_plugged_in 3" 2>/dev/null || true
 
+    # Disable Google Autofill & Credential Manager — their popups block VW login flow
+    echo "Disabling Google Autofill & Credential Manager..."
+    adb shell "settings put secure autofill_service none" 2>/dev/null || true
+    adb shell "settings put secure credential_service none" 2>/dev/null || true
+
     # VNC setup removed — replaced by web remote viewer on :8099
     echo "Phone ready — web remote viewer available via ingress"
 }

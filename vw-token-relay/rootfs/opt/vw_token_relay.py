@@ -6566,6 +6566,22 @@ img{{max-width:100%;height:auto}}</style></head>
         time.sleep(3)
         self._navigate_to_vehicle(target_vid=target_vid)
 
+    def _disable_autofill(self):
+        """Disable Google Autofill & Credential Manager on the phone.
+
+        Their popups appear after GMS data clear and block the VW OIDC
+        login redirect, causing 401 failures. This persists across
+        reboots but we re-apply defensively on every wake cycle.
+        """
+        for setting in ("autofill_service", "credential_service"):
+            try:
+                subprocess.run(
+                    ["adb", "shell", "settings", "put", "secure",
+                     setting, "none"],
+                    capture_output=True, text=True, timeout=10)
+            except Exception:
+                pass
+
     def _wake_app_full_restart(self, target_vid=None):
         """Full force-stop + relaunch cycle. Called if light wake didn't
         produce vehicle-scoped tokens. Gives the app more time to render
@@ -6575,6 +6591,7 @@ img{{max-width:100%;height:auto}}</style></head>
             return
 
         self._wake_screen()
+        self._disable_autofill()
 
         log.info("WAKE: Full restart — force-stopping VW app...")
         try:
@@ -12210,7 +12227,8 @@ fi
                                 pass
                             time.sleep(10)
                         if adb_ok:
-                            log.info("STARVATION: Phone back — clearing GMS data")
+                            log.info("STARVATION: Phone back — disabling autofill + clearing GMS data")
+                            self._disable_autofill()
                             try:
                                 subprocess.run(
                                     ["adb", "shell", "pm", "clear",
