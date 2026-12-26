@@ -2288,20 +2288,56 @@ img{{max-width:100%;height:auto}}</style></head>
         log.info("SPIN: Got carnetVehicleToken (%d chars) via %s", len(token), tsp)
         return token, None
 
-    # Cooldown tracking for climate commands — prevents rapid-fire
-    # duplicate calls that trigger VW's EV_THRESHOLD_EXCEEDED (403).
+    # Cooldown tracking for climate commands — keeps a duplicate of a command
+    # the car already took from being sent again.
     # Keyed by (vid, action) so a stop is never blocked by a recent start.
     # The entry is dropped again when the command ends without the car
     # accepting it, so a caller's retry is a real retry.
-    _climate_last_sent = {}   # (vid, action) → timestamp of last accepted POST
-    _climate_cooldown = 300   # 5 minutes between identical climate commands
+    _climate_last_sent = {}     # (vid, action) → timestamp of last accepted POST
+    _climate_cooldown = 300     # 5 minutes between identical climate commands
+    _climate_last_result = {}   # (vid, action) → final result of the last command sent
+    _climate_in_flight = set()  # (vid, action) a thread is working on right now
+    _climate_lock = threading.Lock()
 
-    # Statuses that end a climate command.  Only these are published to
-    # vw/<vid8>/climate; everything else goes to vw/<vid8>/climate/progress.
+    # VW answers 403 EV_THRESHOLD_EXCEEDED while it is still processing another
+    # request for the same car — typically the temperature change a script
+    # sent just before the start.  The command is offered again until VW takes
+    # it.  Giving up at once, and blocking the caller's retries for the whole
+    # cooldown as this used to, meant the climate never started.
+    _CLIMATE_BUSY_RETRY_INTERVAL = 20   # seconds between attempts
+    _CLIMATE_BUSY_RETRY_BUDGET = 300    # stop offering the command after this long
+
+    # Statuses VW reports once a command has ended.  Only final results are
+    # published to vw/<vid8>/climate; progress goes to vw/<vid8>/climate/progress.
     _CLIMATE_FINAL_STATUSES = ("ACKNOWLEDGED", "COMPLETED")
     # Outcomes VW reports when the car took the command.  A started climate
     # comes back as COMPLETED/SUCCESS; ACCEPTED is the acknowledged form.
     _CLIMATE_OK_OUTCOMES = ("SUCCESS", "ACCEPTED")
+
+    def _climate_final(self, vid, action, status, outcome, ok, record=True, **extra):
+        """Publish the one final result of a climate command.
+
+        Every command ends with exactly one message on vw/<vid8>/climate, so a
+        Home Assistant script can wait for that message and read `ok`:
+        True when the car took the command, False when it did not, None when
+        the command was sent but its result could not be followed.
+
+        status / outcome:
+          COMPLETED, ACKNOWLEDGED / what VW reported (SUCCESS, ACCEPTED, ...)
+          TIMEOUT / ""                      the car did not answer in time
+          REJECTED / EV_THRESHOLD_EXCEEDED  VW stayed busy for the whole budget
+          FAILED / SPIN_FAILED, HTTP_<code>, ...   the command never went out
+          SKIPPED / DUPLICATE               the car took the same command
+                                            less than the cooldown ago
+          SENT / NO_CORRELATION_ID, ...     sent, result unknown
+        """
+        payload = {"status": status, "outcome": outcome, "ok": ok,
+                   "action": action, **extra}
+        if record:
+            self._climate_last_result[(vid, action)] = payload
+        self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/{vid[:8]}/climate",
+                           json.dumps(payload), retain=False)
+        return payload
 
     def _poll_climate_result(self, vid, action, correlation_id, spin_token,
                              attempts=12, interval=10):
@@ -2342,21 +2378,22 @@ img{{max-width:100%;height:auto}}</style></head>
             outcome_str = poll_data.get("data", {}).get("responseOutcomeString", "")
             log.info("CLIMATE poll %d: status=%s outcome=%s",
                      attempt + 1, status_str, outcome_str)
-            payload = json.dumps({"status": status_str, "outcome": outcome_str,
-                                  **base, "attempt": attempt + 1})
             if status_str in self._CLIMATE_FINAL_STATUSES:
-                self.mqttc.publish(topic_final, payload, retain=False)
-                if outcome_str.upper() in self._CLIMATE_OK_OUTCOMES:
+                ok = outcome_str.upper() in self._CLIMATE_OK_OUTCOMES
+                self._climate_final(vid, action, status_str, outcome_str, ok,
+                                    correlationId=correlation_id, attempt=attempt + 1)
+                if ok:
                     log.info("═══ CLIMATE %s SUCCESS (%s) ═══", action.upper(), outcome_str)
                     return True
                 log.warning("═══ CLIMATE %s RESULT: %s ═══", action.upper(), outcome_str)
                 return False
-            self.mqttc.publish(topic_progress, payload, retain=False)
+            self.mqttc.publish(topic_progress,
+                               json.dumps({"status": status_str, "outcome": outcome_str,
+                                           **base, "attempt": attempt + 1}), retain=False)
 
         log.warning("CLIMATE: Polling timed out after %d attempts", attempts)
-        self.mqttc.publish(topic_final,
-                           json.dumps({"status": "TIMEOUT", "outcome": "",
-                                       **base, "attempt": attempts}), retain=False)
+        self._climate_final(vid, action, "TIMEOUT", "", False,
+                            correlationId=correlation_id, attempt=attempts)
         return False
 
     def _api_climate(self, vehicle_id, start=True):
@@ -2365,6 +2402,11 @@ img{{max-width:100%;height:auto}}</style></head>
         The VW API requires a SPIN-authenticated carnetVehicleToken for
         climate commands.  Without it, the API returns 200 + correlationId
         but silently does not execute the command on the vehicle.
+
+        Every command ends with one final message on vw/<vid8>/climate (see
+        _climate_final), except a duplicate that arrives while the same
+        command is still being worked on: that one is dropped, and the running
+        command publishes the result.
         """
         vid = vehicle_id.strip()
         action = "start" if start else "stop"
@@ -2377,11 +2419,27 @@ img{{max-width:100%;height:auto}}</style></head>
 
         log.info("═══ CLIMATE %s ═══ vehicle=%s", action.upper(), vid[:16])
 
-        # ── Cooldown check — prevent rapid-fire duplicate commands ──
+        # ── Duplicate check — one command per (vehicle, action) at a time ──
         cooldown_key = (vid, action)
-        now = time.time()
-        last = self._climate_last_sent.get(cooldown_key, 0)
-        if now - last < self._climate_cooldown:
+        with self._climate_lock:
+            now = time.time()
+            last = self._climate_last_sent.get(cooldown_key, 0)
+            in_flight = cooldown_key in self._climate_in_flight
+            cooling_down = now - last < self._climate_cooldown
+            if not in_flight and not cooling_down:
+                self._climate_in_flight.add(cooldown_key)
+
+        if in_flight:
+            # A second final message here would end a caller's wait for the
+            # command that is still running.
+            log.warning("CLIMATE: Skipping — the same command is still being worked on")
+            self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/error",
+                json.dumps({"error": "climate_in_progress",
+                            "action": action,
+                            "message": "The same climate command is still in progress."}))
+            return
+
+        if cooling_down:
             remaining = int(self._climate_cooldown - (now - last))
             log.warning("CLIMATE: Skipping — previous command sent %ds ago "
                         "(cooldown %ds, %ds remaining)",
@@ -2392,61 +2450,143 @@ img{{max-width:100%;height:auto}}</style></head>
                             "remaining_seconds": remaining,
                             "message": f"Previous climate command sent {int(now - last)}s ago. "
                                        f"Try again in {remaining}s."}))
+            # The cooldown only stands while the car took the previous
+            # command, so tell the caller that instead of leaving it waiting.
+            previous = self._climate_last_result.get(cooldown_key) or {}
+            self._climate_final(vid, action, "SKIPPED", "DUPLICATE",
+                                bool(previous.get("ok")), record=False,
+                                age=int(now - last), remaining_seconds=remaining,
+                                previous_status=previous.get("status"),
+                                previous_outcome=previous.get("outcome"))
             return
+
+        try:
+            self._send_climate_command(vid, action, cooldown_key)
+        except Exception as e:
+            log.error("CLIMATE %s failed unexpectedly: %s", action.upper(), e)
+            self._climate_last_sent.pop(cooldown_key, None)
+            self._climate_final(vid, action, "FAILED", "EXCEPTION", False)
+        finally:
+            with self._climate_lock:
+                self._climate_in_flight.discard(cooldown_key)
+
+    def _send_climate_command(self, vid, action, cooldown_key):
+        """POST one climate command, wait while VW is busy, follow the result."""
+        topic_progress = f"{MQTT_TOPIC_PREFIX}/{vid[:8]}/climate/progress"
+        interval = self._CLIMATE_BUSY_RETRY_INTERVAL
+        budget = self._CLIMATE_BUSY_RETRY_BUDGET
 
         # ── Acquire SPIN token (EV vehicles use WCT) ──
         spin_token, spin_err = self._get_spin_token(vid, tsp="WCT")
         if spin_token is None:
             log.error("CLIMATE: SPIN auth failed: %s", spin_err)
             self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/error",
-                json.dumps({"error": f"climate_spin_failed", "action": action, **(spin_err or {})}))
+                json.dumps({"error": "climate_spin_failed", "action": action, **(spin_err or {})}))
+            self._climate_final(vid, action, "FAILED", "SPIN_FAILED", False)
             return
 
         # ── Send climate command with carnetVehicleToken ──
         url = f"{BASE_URL}/ev/v1/vehicle/{vid}/pretripclimate/{action}"
-        log.info("CLIMATE: POST %s (using SPIN token, %d chars)", url[-50:], len(spin_token))
+        started = time.time()
+        attempt = 0
+        token_renewed = False
+        while True:
+            attempt += 1
+            log.info("CLIMATE: POST %s (using SPIN token, %d chars)", url[-50:], len(spin_token))
+            result, err = self._api_request_with_token("POST", url,
+                                                         body=b"",
+                                                         bearer_token=spin_token)
+            if result is not None:
+                break
 
-        result, err = self._api_request_with_token("POST", url,
-                                                     body=b"",
-                                                     bearer_token=spin_token)
-        if result is not None:
-            # Mark cooldown BEFORE publishing so duplicate commands
-            # arriving while we poll are rejected immediately.
-            self._climate_last_sent[cooldown_key] = time.time()
-
-            self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/response/climate", result)
-            log.info("CLIMATE %s success: %s", action.upper(), result[:200])
-
-            # Poll for command execution status
-            try:
-                resp_data = json.loads(result)
-                correlation_id = resp_data.get("data", {}).get("correlationId") or resp_data.get("correlationId")
-                if correlation_id:
-                    accepted = self._poll_climate_result(
-                        vid, action, correlation_id, spin_token)
-                    if not accepted:
-                        # The car did not take the command (or never answered):
-                        # let the caller's next attempt through instead of
-                        # swallowing it for the rest of the cooldown.
-                        self._climate_last_sent.pop(cooldown_key, None)
-            except Exception as e:
-                log.warning("CLIMATE: Polling error (command was sent): %s", e)
-        else:
             err_code = err.get("code", 0) if isinstance(err, dict) else 0
-            err_body = err.get("body", "") if isinstance(err, dict) else ""
+            err_body = str(err.get("body", "")) if isinstance(err, dict) else ""
+            waited = int(time.time() - started)
 
-            # If VW says a previous request is still in progress,
-            # set the cooldown — retrying immediately won't help.
-            if err_code == 403 and "THRESHOLD_EXCEEDED" in str(err_body):
-                self._climate_last_sent[cooldown_key] = time.time()
-                log.warning("CLIMATE: VW says previous request in progress "
-                            "(EV_THRESHOLD_EXCEEDED) — cooldown set for %ds",
-                            self._climate_cooldown)
-            else:
-                log.error("Climate %s failed: %s", action, err)
+            # VW is still processing another request for this car (usually a
+            # temperature change sent just before): offer the command again.
+            if err_code == 403 and "THRESHOLD_EXCEEDED" in err_body:
+                if attempt == 1:
+                    log.warning("CLIMATE: VW is busy with another request for this car "
+                                "(EV_THRESHOLD_EXCEEDED) — offering the %s again every %ds "
+                                "for up to %ds. VW said: %s",
+                                action, interval, budget, err_body[:200])
+                if waited + interval > budget:
+                    log.error("CLIMATE: VW stayed busy for %ds — giving up on this %s",
+                              waited, action)
+                    self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/error",
+                        json.dumps({"error": f"climate_{err_code}", "action": action}))
+                    self._climate_final(vid, action, "REJECTED", "EV_THRESHOLD_EXCEEDED",
+                                        False, attempt=attempt, waited=waited)
+                    return
+                log.info("CLIMATE: VW still busy after %ds — next attempt in %ds",
+                         waited, interval)
+                self.mqttc.publish(topic_progress,
+                                   json.dumps({"status": "waiting",
+                                               "outcome": "EV_THRESHOLD_EXCEEDED",
+                                               "action": action, "attempt": attempt,
+                                               "waited": waited}), retain=False)
+                time.sleep(interval)
+                continue
 
+            # A long wait can outlive the SPIN token: fetch one more.
+            if err_code == 401 and not token_renewed:
+                token_renewed = True
+                log.info("CLIMATE: SPIN token no longer accepted — fetching a new one")
+                spin_token, spin_err = self._get_spin_token(vid, tsp="WCT")
+                if spin_token is None:
+                    log.error("CLIMATE: SPIN auth failed: %s", spin_err)
+                    self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/error",
+                        json.dumps({"error": "climate_spin_failed", "action": action,
+                                    **(spin_err or {})}))
+                    self._climate_final(vid, action, "FAILED", "SPIN_FAILED", False)
+                    return
+                continue
+
+            log.error("Climate %s failed: %s", action, err)
             self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/error",
                 json.dumps({"error": f"climate_{err_code}", "action": action}))
+            self._climate_final(vid, action, "FAILED",
+                                f"HTTP_{err_code}" if err_code else "REQUEST_FAILED",
+                                False, attempt=attempt)
+            return
+
+        # VW took the command.  Mark the cooldown BEFORE polling so that a
+        # duplicate arriving later is recognised, and let a stop re-open
+        # start (and the reverse).
+        self._climate_last_sent[cooldown_key] = time.time()
+        self._climate_last_sent.pop((vid, "stop" if action == "start" else "start"), None)
+
+        self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/response/climate", result)
+        log.info("CLIMATE %s success: %s", action.upper(), result[:200])
+        if attempt > 1:
+            log.info("CLIMATE: VW took the %s on attempt %d, %ds after the first",
+                     action, attempt, int(time.time() - started))
+
+        # Poll for command execution status
+        correlation_id = None
+        try:
+            resp_data = json.loads(result)
+            correlation_id = resp_data.get("data", {}).get("correlationId") or resp_data.get("correlationId")
+        except Exception as e:
+            log.warning("CLIMATE: Could not read the response (command was sent): %s", e)
+        if not correlation_id:
+            # Nothing to follow: say so instead of leaving the caller waiting.
+            self._climate_final(vid, action, "SENT", "NO_CORRELATION_ID", None)
+            return
+
+        try:
+            accepted = self._poll_climate_result(vid, action, correlation_id, spin_token)
+        except Exception as e:
+            log.warning("CLIMATE: Polling error (command was sent): %s", e)
+            self._climate_final(vid, action, "SENT", "POLLING_FAILED", None,
+                                correlationId=correlation_id)
+            return
+        if not accepted:
+            # The car did not take the command (or never answered):
+            # let the caller's next attempt through instead of
+            # swallowing it for the rest of the cooldown.
+            self._climate_last_sent.pop(cooldown_key, None)
 
     # ── Remote Start (ICE vehicles) ──────────────────────────────────
     @staticmethod
