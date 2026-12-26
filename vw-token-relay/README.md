@@ -32,7 +32,8 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
 ### Token Relay
 - Captures Play Integrity tokens, OAuth access, refresh, and ID tokens from the VW app via Frida hooks
 - Publishes all tokens to MQTT (`vw/token_relay`) with retain for CarConnectivity consumption
-- 20-minute keepalive cycle wakes the app to force token refresh
+- Keeps tokens current without restarting a healthy app: with several cars the app is moved to the next car every 30 minutes for a new vehicle token, and it is reopened when the global token expires. A car that is waiting for its turn has an expired vehicle token; that is expected and not treated as a failure
+- Force-restarts the app only once a token that should be valid has been expired for 5 minutes
 - Auto-recovers from Frida crashes, silent detaches, ADB disconnects, and app restarts
 
 ### Vehicle Commands (via MQTT)

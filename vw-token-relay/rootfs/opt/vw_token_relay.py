@@ -11289,44 +11289,90 @@ fi
             self._check_auto_pause()  # v1.61.0
             return False
 
-    def _tokens_are_fresh(self):
-        """Return True if ALL known tokens are valid for >5 min.
+    def _expected_token_expiries(self):
+        """Expiry times of the tokens that should be valid right now.
 
-        Changed from 'any token fresh' to 'all tokens fresh' so the keepalive
-        properly escalates recovery when one token (e.g. global) has expired
-        even if another (e.g. a vehicle token) is still valid.
+        The VW app holds a vehicle token for one car at a time: the car it
+        is showing.  With more than one car the relay rotates between them
+        (_periodic_vehicle_swap), and the token of a car that is not on
+        screen runs out before that car's next turn.  That is the rotation
+        working, not a fault, and nothing the app is asked to do renews
+        that token before then.
 
-        Uses 10-min threshold to match needs_refresh, so wake immediately
-        escalates to force-restart rather than wasting cycles on wake
-        attempts (the VW app never makes OIDC calls through BoringSSL,
-        so waking alone never produces new tokens).
+        So of the vehicle tokens only the newest counts, together with the
+        global token.  Judging the tokens of the other cars as well made
+        "fresh" impossible with two cars, and the keepalive force-restarted
+        a healthy app twice in every rotation.
         """
         with self._lock:
-            if not self.tokens and not self.global_expiry:
-                return False  # no tokens at all
-            now = datetime.now()
-            for vid, t in self.tokens.items():
-                if now >= t["expiry"] - timedelta(minutes=10):
-                    return False  # this token is expiring/expired
-            if self.global_expiry and now >= self.global_expiry - timedelta(minutes=10):
-                return False  # global token is expiring/expired
-        return True
-
-    def _token_expiries(self):
-        """Expiry times of every token currently held."""
-        with self._lock:
-            expiries = [t["expiry"] for t in self.tokens.values()]
+            expiries = []
+            if self.tokens:
+                expiries.append(max(t["expiry"] for t in self.tokens.values()))
             if self.global_expiry:
                 expiries.append(self.global_expiry)
         return expiries
 
-    def _next_keepalive_wait(self):
-        """Seconds until the next keepalive cycle: the usual 3 minutes, or
-        sooner so that a cycle lands just after the next token expiry."""
+    def _refresh_due(self):
+        """True when a token that should be valid has run out, or will
+        within 10 minutes."""
+        soon = datetime.now() + timedelta(minutes=10)
+        return any(e < soon for e in self._expected_token_expiries())
+
+    def _expected_token_expired(self):
+        """True when a token that should be valid has run out."""
         now = datetime.now()
-        ahead = [(e - now).total_seconds() for e in self._token_expiries()
-                 if e > now]
-        return min([180] + [secs + 5 for secs in ahead])
+        return any(e <= now for e in self._expected_token_expiries())
+
+    def _expected_token_overdue(self):
+        """True when a token that should be valid ran out more than
+        RENEWAL_GRACE_MIN minutes ago.
+
+        Tokens are renewed at expiry, not before: the vehicle swap brings
+        the next vehicle token and reopening the app renews the global
+        token.  Both run at the start of a keepalive cycle, so a token
+        that ran out a moment ago, possibly while this very cycle was
+        waiting on a wake, has not had its renewal yet.  Only once that
+        had its turn and brought nothing is a force-restart called for.
+        """
+        RENEWAL_GRACE_MIN = 5  # one keepalive cycle plus a reopen
+        limit = datetime.now() - timedelta(minutes=RENEWAL_GRACE_MIN)
+        return any(e <= limit for e in self._expected_token_expiries())
+
+    def _tokens_are_fresh(self):
+        """Return True if every token that should be valid now (see
+        _expected_token_expiries) is valid for more than 10 minutes.
+
+        Every such token has to pass, not just one, so the keepalive
+        escalates when the global token has expired even if a vehicle
+        token is still valid.
+
+        The 10-min threshold matches _refresh_due, so a wake that brings
+        no token moves on at once rather than wasting cycles on more
+        wakes (the VW app never makes OIDC calls through BoringSSL, so
+        waking alone never produces new tokens).
+        """
+        expiries = self._expected_token_expiries()
+        if not expiries:
+            return False  # no tokens at all
+        soon = datetime.now() + timedelta(minutes=10)
+        return all(e > soon for e in expiries)
+
+    def _next_keepalive_wait(self):
+        """Seconds until the next keepalive cycle: the usual 3 minutes, but
+        timed so that a cycle lands just after the next token expiry and
+        none starts in the minute before it.
+
+        A cycle that starts shortly before an expiry is still busy when
+        the token runs out (a wake takes most of a minute), and the swap
+        or the reopen that renews the token then has to wait for the
+        cycle after that one.
+        """
+        now = datetime.now()
+        ahead = [(e - now).total_seconds()
+                 for e in self._expected_token_expiries() if e > now]
+        if ahead and min(ahead) <= 180 + 60:
+            return min(ahead) + 5
+        return 180
 
     def _reopen_app_if_expired(self):
         """Close and reopen the app when a token has just expired.
@@ -11337,7 +11383,7 @@ fi
         expiry.  Returns True if fresh tokens arrived.
         """
         now = datetime.now()
-        expired = [e for e in self._token_expiries() if e <= now]
+        expired = [e for e in self._expected_token_expiries() if e <= now]
         if not expired or max(expired) == getattr(self, "_reopened_for", None):
             return False
         if self._handle_pending_login():
@@ -11985,19 +12031,17 @@ fi
         return True
 
     def _token_pipeline_active(self):
-        """Return True if auth_header tokens have been captured recently.
+        """Return True if a new token was captured recently.
 
-        Global and vehicle tokens refresh on different ~75-min cycles,
-        offset by ~15 minutes.  Each has a ~30-min lifetime and there's
-        a ~7-min gap after expiry before a new one appears via
-        auth_header.  This means _tokens_are_fresh() (which requires ALL
-        tokens valid) returns False for ~14 out of every 30 minutes —
-        even though the Frida pipeline is perfectly healthy.
+        A new token arriving shows that the app and the Frida hooks are
+        alive.  For PIPELINE_GRACE_MIN minutes after one, the keepalive
+        gives a token that is close to expiry, or has just expired, time
+        to be renewed instead of force-restarting the app.
 
-        This method checks whether any token was captured within the last
-        PIPELINE_GRACE_MIN minutes.  If so, the pipeline is alive and the
-        keepalive should NOT escalate to force-restart — the app is
-        refreshing tokens internally on its own staggered schedule.
+        New tokens arrive only about every 30 minutes (a vehicle token at
+        each rotation, the global token when it expires), so this is False
+        most of the time.  That alone is not a fault: _tokens_are_fresh()
+        and _expected_token_expired() say whether a token is missing.
         """
         PIPELINE_GRACE_MIN = 12  # slightly > the ~7-min refresh gap
         with self._lock:
@@ -12026,6 +12070,11 @@ fi
 
         tokens_fresh = self._tokens_are_fresh()
         pipeline_active = self._token_pipeline_active()
+        # Holding every token that should be valid is healthy, also in the
+        # last minutes before one runs out: new tokens only arrive about
+        # every 30 minutes, so their age says nothing while these are valid.
+        tokens_valid = (bool(self._expected_token_expiries())
+                        and not self._expected_token_expired())
 
         # v1.58.0: Consumer-starvation signal — how long every token we hold
         # has been expired.  This is independent of SSL/traffic activity, so
@@ -12055,7 +12104,8 @@ fi
             # refresh grace — CarConnectivity cannot authenticate no matter
             # how active SSL looks.  Do NOT let pipeline_active mark healthy.
             status = "critical"
-        elif (tokens_fresh or pipeline_active) and frida_ok and self._consecutive_api_failures == 0:
+        elif ((tokens_fresh or pipeline_active or tokens_valid)
+              and frida_ok and self._consecutive_api_failures == 0):
             status = "healthy"
         elif (
             token_age_min is not None
@@ -12080,6 +12130,7 @@ fi
             "status": status,
             "frida": frida_status,
             "tokens_fresh": tokens_fresh,
+            "tokens_valid": tokens_valid,
             "pipeline_active": pipeline_active,
             "starved_min": starved_min,
             "token_age_min": token_age_min,
@@ -12593,19 +12644,11 @@ fi
                     self._publish_pipeline_health()
                     continue
 
+            # Only the tokens that should be valid now count.  The token of
+            # a car the app is not showing runs out between its turns in the
+            # rotation; that is not something to recover from.
+            needs_refresh = self._refresh_due()
             with self._lock:
-                needs_refresh = False
-                all_expired = True
-                for vid, t in self.tokens.items():
-                    if datetime.now() > t["expiry"] - timedelta(minutes=10):
-                        needs_refresh = True
-                    else:
-                        all_expired = False
-                if self.global_expiry:
-                    if datetime.now() > self.global_expiry - timedelta(minutes=10):
-                        needs_refresh = True
-                    else:
-                        all_expired = False
                 has_any_token = bool(self.tokens) or self.global_token
 
             # ── Periodic vehicle swap ──
@@ -12654,14 +12697,8 @@ fi
                 # the staggered refresh to complete.
                 pipeline_active = self._token_pipeline_active()
 
-                with self._lock:
-                    any_actually_expired = False
-                    now_check = datetime.now()
-                    for vid, t in self.tokens.items():
-                        if now_check >= t["expiry"]:
-                            any_actually_expired = True
-                    if self.global_expiry and now_check >= self.global_expiry:
-                        any_actually_expired = True
+                any_actually_expired = self._expected_token_expired()
+                token_overdue = self._expected_token_overdue()
 
                 if pipeline_active and has_any_token:
                     # v1.61.4: Vehicle tokens (Atlas, Buzz) refresh on
@@ -12701,10 +12738,13 @@ fi
                                     "broken)", global_expired_min)
                         # Fall through to force-restart below
 
-                if not any_actually_expired and has_any_token:
-                    log.info("Tokens still valid but nearing expiry — "
-                             "waiting for app internal refresh "
-                             "(skipping force-restart, next cycle in 3 min)")
+                if not token_overdue and has_any_token:
+                    # Valid, or run out so recently that the swap or the
+                    # reopen that renews it has not had its turn yet.
+                    log.info("No token overdue (expired=%s) — leaving the "
+                             "renewal to the swap and the reopen "
+                             "(skipping force-restart)",
+                             any_actually_expired)
                     no_token_count = 0
                     continue
 
@@ -12812,11 +12852,16 @@ fi
             # ── Proactive token validation ──
             # Make a lightweight test API call to verify the token actually works
             # against VW's servers (catches revoked tokens, PI failures, etc.)
+            # Test the car the app is showing: its token is the one that
+            # should be valid.  A car waiting for its turn in the rotation
+            # usually has none, and falling back to the global token for it
+            # would test something other than the token in use.
             with self._lock:
-                test_vids = list(self.tokens.keys())
-            if test_vids:
-                test_vid = test_vids[0]
-                test_token = self._get_valid_token(test_vid)
+                test_vid = max(self.tokens,
+                               key=lambda v: self.tokens[v]["expiry"],
+                               default=None)
+            if test_vid:
+                test_token = self._get_valid_token(test_vid, vehicle_only=True)
                 if test_token:
                     test_url = f"{BASE_URL}/rvs/v1/vehicle/{test_vid}"
                     test_headers = {**self._get_api_headers(), "Authorization": f"Bearer {test_token}"}
