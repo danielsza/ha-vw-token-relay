@@ -11016,15 +11016,6 @@ fi
                 target=self._populate_device_headers, daemon=True
             ).start()
 
-        # ── Post-attach: scan SharedPreferences for tokens (Part D) ──
-        # Give the app a few more seconds to fully initialize before scanning
-        if not self.refresh_token or not self.code_verifier:
-            try:
-                time.sleep(3)
-                self._scan_shared_prefs_for_tokens()
-            except Exception as e:
-                log.debug("Post-attach SharedPreferences scan failed: %s", e)
-
         return True
 
     def _rpc(self, name, *args, timeout=15):
@@ -11107,108 +11098,6 @@ fi
         except Exception as e:
             log.warning("REHOOK: Failed: %s", e)
             return False
-
-    def _scan_shared_prefs_for_tokens(self):
-        """Scan the VW app's SharedPreferences for OAuth tokens via Frida RPC.
-
-        This is a third layer of defense for token recovery:
-          1. MQTT retained message (restored on startup)
-          2. Frida OIDC capture (fixed gzip handling)
-          3. SharedPreferences scan (this method)
-
-        The VW app may persist refresh_token or access_token in its
-        SharedPreferences XML files.  We scan them and extract anything
-        useful when refresh_token or code_verifier is missing.
-
-        Returns True if we found and stored at least one new token.
-        """
-        if self.script is None:
-            return False
-
-        found_something = False
-        try:
-            # Step 1: List all SharedPreferences files
-            raw = self._rpc("read_shared_prefs", "")
-            import json as _json
-            listing = _json.loads(raw)
-            if "error" in listing:
-                log.warning("SHAREDPREFS: listing error: %s", listing["error"])
-                return False
-
-            files = listing.get("files", [])
-            log.info("SHAREDPREFS: scanning %d prefs files for OAuth tokens...", len(files))
-
-            # Token-related keys to look for
-            token_keys = {
-                "refresh_token", "refreshToken", "refreshtoken",
-                "access_token", "accessToken", "accesstoken",
-                "id_token", "idToken", "idtoken",
-                "code_verifier", "codeVerifier", "codeverifier",
-                "oauth_token", "oauthToken",
-            }
-
-            for pf in files:
-                # Strip .xml extension for SharedPreferences name
-                pref_name = pf.replace(".xml", "")
-                try:
-                    raw = self._rpc("read_shared_prefs", pref_name)
-                    pdata = _json.loads(raw)
-                    if "error" in pdata:
-                        continue
-
-                    entries = pdata.get("entries", {})
-                    if not entries:
-                        continue
-
-                    # Check each key for token-like values
-                    for key, value in entries.items():
-                        if not value or len(str(value)) < 20:
-                            continue  # skip short values
-
-                        key_lower = key.lower().replace("_", "").replace("-", "")
-
-                        # Check for refresh_token
-                        if ("refreshtoken" in key_lower or key in ("refresh_token", "refreshToken")) and not self.refresh_token:
-                            self.refresh_token = str(value)
-                            log.info("SHAREDPREFS: Found refresh_token in %s key=%s (len=%d)",
-                                     pref_name, key, len(self.refresh_token))
-                            found_something = True
-
-                        # Check for code_verifier
-                        elif ("codeverifier" in key_lower or key in ("code_verifier", "codeVerifier")) and not self.code_verifier:
-                            self.code_verifier = str(value)
-                            log.info("SHAREDPREFS: Found code_verifier in %s key=%s (len=%d)",
-                                     pref_name, key, len(self.code_verifier))
-                            found_something = True
-
-                        # Check for access_token (less useful but good fallback)
-                        elif ("accesstoken" in key_lower or key in ("access_token", "accessToken")):
-                            if not self.global_token and len(str(value)) > 100:
-                                log.info("SHAREDPREFS: Found access_token in %s key=%s (len=%d) — storing",
-                                         pref_name, key, len(str(value)))
-                                self._store_token_from_header(str(value), "shared_prefs")
-                                found_something = True
-
-                        # Check for id_token
-                        elif ("idtoken" in key_lower or key in ("id_token", "idToken")) and not self.id_token:
-                            self.id_token = str(value)
-                            log.info("SHAREDPREFS: Found id_token in %s key=%s (len=%d)",
-                                     pref_name, key, len(self.id_token))
-                            found_something = True
-
-                except Exception as e:
-                    log.debug("SHAREDPREFS: error reading %s: %s", pref_name, e)
-                    continue
-
-            if found_something:
-                log.info("SHAREDPREFS: scan complete — found new tokens!")
-            else:
-                log.info("SHAREDPREFS: scan complete — no new tokens found in %d files", len(files))
-
-        except Exception as e:
-            log.warning("SHAREDPREFS: scan failed: %s", e)
-
-        return found_something
 
     def _frida_hooks_have_ssl_activity(self):
         """Check if Frida hooks are showing SSL activity since last check.
@@ -12576,7 +12465,20 @@ fi
                     or (datetime.now() - self._last_recovery_time).total_seconds() > 360  # 6 min
                 )
 
-                # Determine appropriate timeout based on state
+                # Determine appropriate timeout based on state.
+                #
+                # After a restart of the relay the verifier is missing until
+                # the app's next token exchange has been captured: the copy
+                # in the retained vw/token_relay message does not survive,
+                # because the publish from the auth_header handler that
+                # follows right after it leaves it out.  So the
+                # shorter limits below apply from a start until the hooks
+                # have shown that they capture a token exchange (at most
+                # 30 minutes), and 55 minutes from then on.  The direct
+                # refresh the verifier was for is switched off; this check
+                # is the one place where it still counts.  Keeping the
+                # verifier across restarts would switch the shorter limits
+                # off for good.
                 has_direct_refresh = bool(self.refresh_token and self.code_verifier)
                 ssl_active = self._frida_hooks_have_ssl_activity()
 
@@ -12984,17 +12886,6 @@ fi
                     self._recovery_attempts_since_success = 0
                     self._consecutive_api_failures = 0
                     continue
-
-                # ── Step 3.5: scan SharedPreferences for token material ──
-                # (Direct IDP refresh disabled — relay uses Frida-captured
-                #  tokens only.  SharedPrefs scan still seeds refresh_token /
-                #  code_verifier for the app's own internal refresh path.)
-                if not self.refresh_token or not self.code_verifier:
-                    log.info("RECOVERY: Scanning SharedPreferences for tokens...")
-                    try:
-                        self._scan_shared_prefs_for_tokens()
-                    except Exception as e:
-                        log.debug("RECOVERY: SharedPreferences scan error: %s", e)
 
                 # ── Step 4: full re-login as last resort ──
                 # Only escalate to auto re-login after 3+ failed recovery

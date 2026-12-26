@@ -399,7 +399,7 @@ class Phone:
     _handle_pending_login = staticmethod(lambda: False)
     _get_foreground_activity = staticmethod(lambda: "com.vw.carnet.releaseca/.MainActivity")
     _get_api_headers = staticmethod(dict)
-    _rehook_frida = _publish_tokens = _scan_shared_prefs_for_tokens = staticmethod(lambda: None)
+    _rehook_frida = _publish_tokens = staticmethod(lambda: None)
     _fix_playstore_crash = staticmethod(lambda: False)
 
 
@@ -692,7 +692,7 @@ class TheAppEndsUpOnAnotherCar(unittest.TestCase):
     def test_a_restored_token_is_not_a_car_on_screen(self):
         phone = Phone()
         phone._capture(_jwt(START + TOKEN_LIFE, ATLAS), "mqtt_retained")
-        phone._capture(_jwt(START + TOKEN_LIFE, ATLAS), "shared_prefs")
+        phone._capture(_jwt(START + TOKEN_LIFE, ATLAS), "token_response")
         self.assertEqual(phone._on_screen_vid, BUZZ)
         phone._capture(_jwt(START + TOKEN_LIFE, ATLAS),
                        "https://vw.example/rvs/v1/location/vehicle/" + ATLAS)

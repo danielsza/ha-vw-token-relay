@@ -95,9 +95,9 @@ The agent hooks three BoringSSL functions:
 - **`SSL_write`** — Captures outgoing HTTP requests (method, path, Host, Authorization headers)
 - **`SSL_read`** — Captures incoming HTTP responses, handles chunked transfer encoding and gzip decompression via native zlib
 
-Java is used **only** for RPC exports (`readSharedPrefs`, `signWithKeystore`) via `Java.performNow` — one-shot JNI calls that don't modify ART method structs.
+Since v1.59.4 the agent uses no Java at all: `frida-java-bridge` itself crashed the app, so it was removed, and the RPC exports that needed it (`readSharedPrefs`, `signWithKeystore`, `listKeystoreAliases`, `evalReactNative`) only return an error. The relay no longer calls `readSharedPrefs` to look for tokens (v1.61.14); every token comes from the native hooks.
 
-The agent is compiled with `frida-compile` to bundle `frida-java-bridge` (required since Frida 17 decoupled it from core). Frida globals (`Module`, etc.) are accessed via `Process.enumerateModules()` to avoid shadowing by the bundler.
+The agent is a single file with no imports and is copied into the image as it is (no `frida-compile` step). Native exports are looked up via `Process.enumerateModules()`.
 
 ## Quickstart
 

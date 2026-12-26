@@ -51,13 +51,41 @@ class RpcTimeoutTests(unittest.TestCase):
 
     def test_no_direct_rpc_calls_left_on_the_recovery_path(self):
         src = SRC.read_text(encoding="utf-8")
-        wanted = {"_rehook_frida", "_frida_hooks_have_ssl_activity",
-                  "_scan_shared_prefs_for_tokens"}
+        wanted = {"_rehook_frida", "_frida_hooks_have_ssl_activity"}
         bodies = [ast.get_source_segment(src, n) for n in ast.walk(TREE)
                   if isinstance(n, ast.FunctionDef) and n.name in wanted]
         self.assertEqual(len(bodies), len(wanted))
         for body in bodies:
             self.assertNotIn("exports_sync", body)
+
+
+class PreferencesScanTests(unittest.TestCase):
+    """The agent has not been able to read the app's preferences since
+    v1.59.4 (its readSharedPrefs only returns an error), so the relay's
+    scan of them for tokens could only log a warning: one at every start,
+    "SHAREDPREFS: listing error: Java bridge disabled in agent v3.3"."""
+
+    def _source_of(self, name):
+        src = SRC.read_text(encoding="utf-8")
+        return next(ast.get_source_segment(src, n) for n in ast.walk(TREE)
+                    if isinstance(n, ast.FunctionDef) and n.name == name)
+
+    def test_the_scan_is_gone(self):
+        names = {n.name for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef)}
+        self.assertNotIn("_scan_shared_prefs_for_tokens", names)
+        self.assertNotIn("SHAREDPREFS:", SRC.read_text(encoding="utf-8"))
+
+    def test_nothing_asks_for_it_after_attaching_or_while_recovering(self):
+        for name in ("_attach_frida", "_keepalive_loop"):
+            body = self._source_of(name)
+            self.assertNotIn("shared_prefs", body, name)
+            self.assertNotIn("SharedPreferences", body, name)
+
+    def test_the_agent_still_answers_with_an_error(self):
+        # If the agent ever reads preferences again, this test is the
+        # reminder that the relay stopped asking.
+        agent = (SRC.parents[2] / "frida-agent/agent.js").read_text(encoding="utf-8")
+        self.assertIn("readSharedPrefs: function (prefName) { return _JAVA_STUB_ERROR; }", agent)
 
 
 if __name__ == "__main__":
