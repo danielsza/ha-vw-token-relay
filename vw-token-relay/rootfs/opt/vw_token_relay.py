@@ -759,9 +759,27 @@ class VWTokenRelay:
         # Periodic vehicle swap: rotate the VW app between vehicles so
         # Frida captures fresh tokens for both.  The swap skips if a UI
         # remote start is in progress or maintenance mode is active.
-        self._vehicle_swap_interval = 30  # minutes between swaps
+        #
+        # A vehicle token lives 30 minutes.  Swapping after 25 gives the
+        # next car its token while the old one still has 5 minutes to run,
+        # so the car on screen is never without one.  The car that comes on
+        # screen gets a full 30-minute token as long as its previous token
+        # has run out, which with two cars it did 20 minutes earlier
+        # (measured 2026-12-26: a swap 25 minutes into a token gave the
+        # other car 30 minutes).  A car whose token is still valid keeps it
+        # and gets nothing from a swap, so its turn waits for that token to
+        # run out (see _vehicle_swap_due).
+        self._vehicle_swap_interval = 25  # minutes between swaps
         self._last_vehicle_swap = None    # datetime of last swap
         self._vehicle_swap_enabled = True
+        self._swap_postponed_for = None   # (car, expiry) last logged as waited for
+        # The car the app is showing: the one whose token it last sent.
+        self._on_screen_vid = None
+        # What the keepalive last started a cycle early for (see
+        # _next_keepalive_wait), and the expiry it last reopened the app
+        # for (see _reopen_app_if_expired).
+        self._hurried_for = None
+        self._reopened_for = None
         # Ordered list of vehicle UUIDs to rotate through.
         # The swap cycles through this list round-robin.
         self._swap_vehicle_list = []  # populated from vehicle_ids once known
@@ -1790,11 +1808,13 @@ img{{max-width:100%;height:auto}}</style></head>
                 self._vehicle_swap_enabled = True
                 threading.Thread(
                     target=self._periodic_vehicle_swap,
+                    kwargs={"force": True},
                     daemon=True).start()
             elif sub == "status":
                 vid_names = {"702b3cc5": "Buzz", "90bf07c5": "Atlas"}
-                cur_vid = (self._swap_vehicle_list[self._swap_vehicle_index]
-                           if self._swap_vehicle_list else None)
+                cur_vid = self._car_on_screen() or (
+                    self._swap_vehicle_list[self._swap_vehicle_index]
+                    if self._swap_vehicle_list else None)
                 self.mqttc.publish(
                     f"{MQTT_TOPIC_PREFIX}/vehicle_swap",
                     json.dumps({
@@ -10098,6 +10118,15 @@ fi
             vehicle_id = claims.get("tid")  # vehicle-scoped tokens have tid
 
             with self._lock:
+                if vehicle_id and str(url).startswith("http"):
+                    # A request of the app itself (not a token restored
+                    # from MQTT or read from storage).  The app asks for a
+                    # car's data only while it shows that car, every 10
+                    # seconds, with that car's token.
+                    if vehicle_id != self._on_screen_vid:
+                        log.info("Car on screen: %s (was %s)", vehicle_id[:8],
+                                 (self._on_screen_vid or "unknown")[:8])
+                    self._on_screen_vid = vehicle_id
                 if vehicle_id:
                     old = self.tokens.get(vehicle_id, {}).get("token", "")
                     if old != token:
@@ -11289,25 +11318,49 @@ fi
             self._check_auto_pause()  # v1.61.0
             return False
 
+    def _car_on_screen(self):
+        """The car whose vehicle token should be valid right now, or None.
+
+        That is the car the app is showing, known from the token it sends
+        with its requests (see _store_token_from_header).  Until the first
+        such request after a start it is taken to be the car with the
+        newest token.
+
+        The newest token alone is not a safe guide: when the app comes
+        back to a car that still holds a valid token it keeps using that
+        older token, which then runs out first while the car is on screen
+        (2026-12-26: the Atlas came back on screen at 12:27 with a token
+        until 12:47 while the Buzz held one until 12:54; the app stopped
+        asking for data at 12:46 and nothing renewed the token for 3
+        minutes).  The same happens when reopening the app brings up the
+        other car (12:50 that day).
+        """
+        with self._lock:
+            if self._on_screen_vid in self.tokens:
+                return self._on_screen_vid
+            return max(self.tokens, key=lambda v: self.tokens[v]["expiry"],
+                       default=None)
+
     def _expected_token_expiries(self):
         """Expiry times of the tokens that should be valid right now.
 
-        The VW app holds a vehicle token for one car at a time: the car it
-        is showing.  With more than one car the relay rotates between them
+        The VW app renews a vehicle token only for the car it is showing.
+        With more than one car the relay rotates between them
         (_periodic_vehicle_swap), and the token of a car that is not on
         screen runs out before that car's next turn.  That is the rotation
         working, not a fault, and nothing the app is asked to do renews
         that token before then.
 
-        So of the vehicle tokens only the newest counts, together with the
-        global token.  Judging the tokens of the other cars as well made
-        "fresh" impossible with two cars, and the keepalive force-restarted
-        a healthy app twice in every rotation.
+        So of the vehicle tokens only that of the car on screen counts,
+        together with the global token.  Judging the tokens of the other
+        cars as well made "fresh" impossible with two cars, and the
+        keepalive force-restarted a healthy app twice in every rotation.
         """
         with self._lock:
             expiries = []
-            if self.tokens:
-                expiries.append(max(t["expiry"] for t in self.tokens.values()))
+            car = self._car_on_screen()
+            if car is not None:
+                expiries.append(self.tokens[car]["expiry"])
             if self.global_expiry:
                 expiries.append(self.global_expiry)
         return expiries
@@ -11357,21 +11410,133 @@ fi
         soon = datetime.now() + timedelta(minutes=10)
         return all(e > soon for e in expiries)
 
+    def _next_swap_car(self):
+        """The car the vehicle swap goes to next: the one after the car the
+        app is showing.  None with fewer than two cars.
+
+        Counting turns alone goes wrong when the app ends up on another
+        car in between (a command, or a reopen that lands on another car):
+        the swap would "move" to the car already on screen, and the other
+        car would wait a second turn.
+        """
+        with self._lock:
+            cars = list(self._swap_vehicle_list or self.vehicle_ids)
+        if len(cars) < 2:
+            return None
+        on_screen = self._car_on_screen()
+        if on_screen in cars:
+            at = cars.index(on_screen)
+        else:
+            at = self._swap_vehicle_index % len(cars)
+        return cars[(at + 1) % len(cars)]
+
+    def _vehicle_swap_due(self):
+        """When the periodic vehicle swap is due, or None when there is
+        none (off, or fewer than two cars).
+
+        That is _vehicle_swap_interval minutes after the last swap (right
+        away for a relay that has not swapped yet), but not before the
+        token of the next car has run out.  A car that still holds a valid
+        token keeps it when it comes on screen: the swap brings no new
+        token, and the old one runs out on screen instead.  On 2026-12-26
+        that happened twice (the Atlas at 12:27, its token ran out at
+        12:47; the Buzz at 14:46, at 14:48), and both times the next
+        reopen of the app ended on the other car.
+
+        With the cars taking turns undisturbed this never waits: the next
+        car's token ran out 20 minutes before its turn.  It does after
+        something else put a car on screen (a remote start, a restart).
+        Both cars then hold a valid token for as long as the swap waits.
+        """
+        if not self._vehicle_swap_enabled:
+            return None
+        car = self._next_swap_car()
+        if car is None:
+            return None
+        if self._last_vehicle_swap is None:
+            due = datetime.min
+        else:
+            due = self._last_vehicle_swap + timedelta(
+                minutes=self._vehicle_swap_interval)
+        with self._lock:
+            held = self.tokens.get(car, {}).get("expiry")
+        if held is not None and held > datetime.now():
+            due = max(due, held + timedelta(seconds=2))
+        return due
+
+    def _log_swap_waiting_for_token(self, now):
+        """Say once that the swap is past its interval and waits for the
+        next car's token to run out."""
+        if (self._last_vehicle_swap is not None
+                and now < self._last_vehicle_swap + timedelta(
+                    minutes=self._vehicle_swap_interval)):
+            return  # simply not time yet
+        car = self._next_swap_car()
+        with self._lock:
+            held = self.tokens.get(car, {}).get("expiry")
+        if held is None or self._swap_postponed_for == (car, held):
+            return
+        self._swap_postponed_for = (car, held)
+        log.info("VEHICLE_SWAP: %s still holds a token until %s — its turn "
+                 "starts when that has run out",
+                 car[:8], held.strftime("%H:%M:%S"))
+
+    def _seconds_to_vehicle_swap(self):
+        """Seconds until the periodic vehicle swap is due (negative once it
+        is), or None when there is no swap to wait for: none at all, or
+        one that goes with the next cycle whenever that is (a relay that
+        has not swapped yet)."""
+        due = self._vehicle_swap_due()
+        if due is None or due == datetime.min:
+            return None
+        return (due - datetime.now()).total_seconds()
+
+    def _late_for_cycle(self):
+        """What came due while the last cycle was busy and now waits for
+        the start of a cycle: a token that ran out and has not had its
+        reopen, and the vehicle swap.  Empty when there is nothing."""
+        late = []
+        now = datetime.now()
+        expired = [e for e in self._expected_token_expiries() if e <= now]
+        if expired and max(expired) != self._reopened_for:
+            late.append(("token", max(expired)))
+        swap_in = self._seconds_to_vehicle_swap()
+        if swap_in is not None and swap_in <= 0:
+            late.append(("swap", self._last_vehicle_swap))
+        return tuple(late)
+
     def _next_keepalive_wait(self):
         """Seconds until the next keepalive cycle: the usual 3 minutes, but
         timed so that a cycle lands just after the next token expiry and
-        none starts in the minute before it.
+        just after the vehicle swap becomes due, and none starts in the
+        minute before either.
 
         A cycle that starts shortly before an expiry is still busy when
         the token runs out (a wake takes most of a minute), and the swap
         or the reopen that renews the token then has to wait for the
-        cycle after that one.
+        cycle after that one.  The swap is done at the start of a cycle,
+        so a cycle has to start when it is due for it to be on time.
+
+        The swap comes every 25 minutes and the global token runs out
+        every 30, so now and then the two fall within a minute of each
+        other and the second comes due while the cycle for the first is
+        still busy.  It then gets a cycle of its own right away, once: if
+        that cycle cannot deal with it (maintenance, a login in progress,
+        a remote start), the usual rhythm applies again.
         """
+        late = self._late_for_cycle()
+        if late and late != self._hurried_for:
+            self._hurried_for = late
+            return 2
+        # (seconds until it is due, seconds until the cycle for it)
         now = datetime.now()
-        ahead = [(e - now).total_seconds()
+        ahead = [((e - now).total_seconds(), (e - now).total_seconds() + 5)
                  for e in self._expected_token_expiries() if e > now]
-        if ahead and min(ahead) <= 180 + 60:
-            return min(ahead) + 5
+        swap_in = self._seconds_to_vehicle_swap()
+        if swap_in is not None and swap_in > 0:
+            ahead.append((swap_in, swap_in + 1))
+        if ahead and min(ahead)[0] <= 180 + 60:
+            return min(ahead)[1]
         return 180
 
     def _reopen_app_if_expired(self):
@@ -11384,7 +11549,7 @@ fi
         """
         now = datetime.now()
         expired = [e for e in self._expected_token_expiries() if e <= now]
-        if not expired or max(expired) == getattr(self, "_reopened_for", None):
+        if not expired or max(expired) == self._reopened_for:
             return False
         if self._handle_pending_login():
             return False
@@ -12131,6 +12296,7 @@ fi
             "frida": frida_status,
             "tokens_fresh": tokens_fresh,
             "tokens_valid": tokens_valid,
+            "on_screen": self._car_on_screen(),
             "pipeline_active": pipeline_active,
             "starved_min": starved_min,
             "token_age_min": token_age_min,
@@ -12153,17 +12319,22 @@ fi
         )
 
     # ── Periodic vehicle swap ──────────────────────────────────────
-    def _periodic_vehicle_swap(self):
+    def _periodic_vehicle_swap(self, force=False):
         """Rotate the VW app to the next vehicle so Frida captures fresh
         tokens for all vehicles (not just whichever one the app landed on).
 
         Called from the keepalive loop.  Skips silently when:
           - vehicle swap is disabled
           - not enough time has elapsed since the last swap
+          - the next vehicle still holds a valid token (see
+            _vehicle_swap_due)
           - a UI remote start is in progress (_ui_rst_lock held)
           - maintenance mode is active
           - fewer than 2 vehicles are known
           - the phone is down or Frida is detached
+
+        force=True (vw/cmd/vehicle_swap "now") swaps regardless of the
+        time and of the next vehicle's token.
         """
         if not self._vehicle_swap_enabled:
             return
@@ -12180,11 +12351,14 @@ fi
             log.info("VEHICLE_SWAP: Vehicle list updated: %s",
                      [v[:8] for v in self._swap_vehicle_list])
 
-        # Check time elapsed
+        # Check time elapsed, and that the next car needs a token
         now = datetime.now()
-        if self._last_vehicle_swap is not None:
-            elapsed = (now - self._last_vehicle_swap).total_seconds() / 60
-            if elapsed < self._vehicle_swap_interval:
+        if not force:
+            due = self._vehicle_swap_due()
+            if due is None:
+                return
+            if now < due:
+                self._log_swap_waiting_for_token(now)
                 return  # too soon
 
         # Skip if maintenance mode is on (another UI flow is running)
@@ -12211,9 +12385,9 @@ fi
             log.debug("VEHICLE_SWAP: Skipping — Frida not attached")
             return
 
-        # Determine next vehicle
-        next_idx = (self._swap_vehicle_index + 1) % len(self._swap_vehicle_list)
-        next_vid = self._swap_vehicle_list[next_idx]
+        # Determine next vehicle: the one after the car the app is showing
+        next_vid = self._next_swap_car()
+        next_idx = self._swap_vehicle_list.index(next_vid)
 
         # Map short IDs to names for logging
         vid_names = {"702b3cc5": "Buzz", "90bf07c5": "Atlas"}
@@ -12284,9 +12458,14 @@ fi
         aggressively: wake → force-restart → re-login with short waits
         between retries so total recovery stays under ~5 min."""
         no_token_count = 0
+        # What is due already when the loop starts gets its turn with the
+        # first cycle, as always.  Only what comes due during a cycle is
+        # given one right away (see _next_keepalive_wait).
+        self._hurried_for = self._late_for_cycle()
 
         while self._running:
-            # Wait up to 3 minutes, or sooner if a token is about to expire.
+            # Wait up to 3 minutes, or sooner if a token is about to expire
+            # or the vehicle swap is due.
             # _recovery_event wakes us immediately when _on_detached fires.
             self._recovery_event.wait(timeout=self._next_keepalive_wait())
             self._recovery_event.clear()
@@ -12644,10 +12823,6 @@ fi
                     self._publish_pipeline_health()
                     continue
 
-            # Only the tokens that should be valid now count.  The token of
-            # a car the app is not showing runs out between its turns in the
-            # rotation; that is not something to recover from.
-            needs_refresh = self._refresh_due()
             with self._lock:
                 has_any_token = bool(self.tokens) or self.global_token
 
@@ -12659,6 +12834,15 @@ fi
                 self._periodic_vehicle_swap()
             except Exception as e:
                 log.error("KEEPALIVE: Vehicle swap error (non-fatal): %s", e)
+
+            # Only the tokens that should be valid now count.  The token of
+            # a car the app is not showing runs out between its turns in the
+            # rotation; that is not something to recover from.  Asked after
+            # the swap: the swap is the renewal, and the car it brought on
+            # screen is the one to judge.  (Asked before it, the answer was
+            # about the car that had just left, and every swap was followed
+            # by a wake of the app for a token it no longer needed.)
+            needs_refresh = self._refresh_due()
 
             # ── Try gentle reopen before force-restart ──
             if needs_refresh and has_any_token:
@@ -12856,10 +13040,7 @@ fi
             # should be valid.  A car waiting for its turn in the rotation
             # usually has none, and falling back to the global token for it
             # would test something other than the token in use.
-            with self._lock:
-                test_vid = max(self.tokens,
-                               key=lambda v: self.tokens[v]["expiry"],
-                               default=None)
+            test_vid = self._car_on_screen()
             if test_vid:
                 test_token = self._get_valid_token(test_vid, vehicle_only=True)
                 if test_token:

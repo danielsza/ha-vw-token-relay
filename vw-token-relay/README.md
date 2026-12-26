@@ -32,7 +32,9 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
 ### Token Relay
 - Captures Play Integrity tokens, OAuth access, refresh, and ID tokens from the VW app via Frida hooks
 - Publishes all tokens to MQTT (`vw/token_relay`) with retain for CarConnectivity consumption
-- Keeps tokens current without restarting a healthy app: with several cars the app is moved to the next car every 30 minutes for a new vehicle token, and it is reopened when the global token expires. A car that is waiting for its turn has an expired vehicle token; that is expected and not treated as a failure
+- Keeps tokens current without restarting a healthy app: with several cars the app is moved to the next car every 25 minutes, 5 minutes before the 30-minute vehicle token of the car on screen runs out, and the next car gets a full 30-minute token. The app is reopened when the global token expires. A car that is waiting for its turn has an expired vehicle token; that is expected and not treated as a failure
+- Follows the car the app is actually showing (the one it sends requests for), so a car that comes back on screen with an older token, or an app that reopens on the other car, is noticed and its token renewed when it runs out. `vw/pipeline_health` reports it as `on_screen`
+- A swap brings a new token only to a car whose token has run out, so after something else put a car on screen (a remote start, a restart) the next car's turn waits until its token has run out; both cars hold a valid token in the meantime
 - Force-restarts the app only once a token that should be valid has been expired for 5 minutes
 - Auto-recovers from Frida crashes, silent detaches, ADB disconnects, and app restarts
 
@@ -42,6 +44,7 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
 - **Remote start (ICE):** `vw/cmd/ui_remote_start` / `vw/cmd/ui_remote_start_stop` — drives the app's UI to start/stop the engine (see below)
 - **Vehicle status:** `vw/cmd/vehicle_status` — queries vehicle data
 - **Wake app:** `vw/cmd/wake_app` — force token refresh
+- **Vehicle rotation:** `vw/cmd/vehicle_swap` — `now` moves the app to the next car at once, `off`/`on` stops and resumes the rotation, a number (5–240) sets the minutes between swaps until the relay restarts (default 25), `status` publishes the state to `vw/vehicle_swap`. `vw/cmd/switch_vehicle` with a vehicle UUID puts that car on screen
 
 ### Remote Start (ICE/hybrid vehicles)
 
