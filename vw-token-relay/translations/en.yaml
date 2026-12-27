@@ -11,7 +11,8 @@ configuration:
       Time of day for the planned restart, as HH:MM in Home Assistant's time
       zone, for example 03:00.
   app_restart_on_low_memory:
-    name: Restart the VW app when its memory runs low
+    name: Restart the VW app when its memory fills up
     description: >-
-      Between the planned restarts, restart the app when it comes close to
-      running out of memory, before it crashes.
+      Between the planned restarts, restart the app when its memory fills
+      up: at the time above once it is half full, and at once when it is
+      close to running out, before it crashes.

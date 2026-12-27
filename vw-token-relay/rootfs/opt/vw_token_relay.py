@@ -99,6 +99,14 @@ PLANNED_RESTART_WINDOW_HOURS = 2
 APP_RESTART_MIN_APP_AGE_MIN = 60
 # How often the app's memory is read.
 APP_MEMORY_CHECK_MINUTES = 30
+# The app gains about 1.3 MB of Java heap with every reopen, some 60 MB
+# a day (2026-12-27: 11 MB three minutes after a start, 61 MB after 21.7
+# hours and 43 reopens), and Android lets it have 512 MB.  So a week is
+# about as long as it lasts.  Once the heap in use has reached this share
+# of the most the app may have, the app is restarted at the planned time
+# of day on whatever day it is, rather than at some hour of the day when
+# memory gets tight.
+APP_HEAP_QUIET_RESTART_PCT = 50
 # Memory is tight when the Java heap the app has in use reaches this
 # share of the most Android lets it have (at 100 it crashes with an
 # OutOfMemoryError)...
@@ -280,15 +288,28 @@ def _describe_app_memory(mem):
     elif heap is not None:
         parts.append("Java heap %d MB" % heap)
     if mem.get("activities") is not None:
-        parts.append("%d activities" % mem["activities"])
+        parts.append("%d activit%s" % (mem["activities"],
+                                       "y" if mem["activities"] == 1 else "ies"))
     if mem.get("phone_available_mb") is not None and mem.get("phone_total_mb"):
         parts.append("phone has %d of %d MB free"
                      % (mem["phone_available_mb"], mem["phone_total_mb"]))
     return ", ".join(parts)
 
 
+def _app_memory_filling(mem):
+    """Why the app should be restarted for memory at the next quiet time,
+    in words, or None: its Java heap is at APP_HEAP_QUIET_RESTART_PCT of
+    its limit or more."""
+    heap, limit = mem.get("java_heap_mb"), mem.get("java_heap_limit_mb")
+    if heap is not None and limit and heap * 100 >= limit * APP_HEAP_QUIET_RESTART_PCT:
+        return ("its Java heap is at %d%% of its %d MB limit"
+                % (heap * 100 // limit, limit))
+    return None
+
+
 def _app_memory_tight(mem):
-    """Why the app should be restarted for memory, in words, or None."""
+    """Why the app should be restarted for memory at once, in words, or
+    None."""
     heap, limit = mem.get("java_heap_mb"), mem.get("java_heap_limit_mb")
     if heap is not None and limit and heap * 100 >= limit * APP_HEAP_RESTART_PCT:
         return ("its Java heap is at %d%% of its %d MB limit"
@@ -937,6 +958,7 @@ class VWTokenRelay:
         self.idp_client_id = None   # OIDC client_id captured from app token requests
         self.idp_token_url = None   # OIDC token endpoint URL captured from app traffic
         self.vehicle_ids = []
+        self._vehicle_vins = {}     # vehicle id -> VIN, from the garage
         self.user_id = None
 
         # Vehicle data cache — keyed by vehicle ID
@@ -1020,6 +1042,7 @@ class VWTokenRelay:
         self._app_restart_on_low_memory = (
             APP_RESTART_ON_LOW_MEMORY.strip().lower() not in ("false", "0", "no", "off"))
         self._planned_restart_handled = None  # planned time dealt with (done, not needed, or missed)
+        self._quiet_time_handled = None       # same for the daily look at a filling heap
         self._app_restart_requested = False   # set by vw/cmd/app_restart, done by the keepalive
         self._app_restart_running = False     # the app is being restarted on purpose
         self._app_restart_waiting = None      # (reason, what is in the way) last logged
@@ -5951,12 +5974,17 @@ img{{max-width:100%;height:auto}}</style></head>
                     # is usually Buzz)
                     tap_card = cards[0]
                     if len(cards) > 1:
-                        # Try to match target_vid first
+                        # Try to match target_vid first.  The cards show
+                        # the VIN, and the garage data says which vehicle
+                        # id that is.  (Up to v1.61.15 the vehicle id itself
+                        # was looked for on the card, which never matched,
+                        # so the Atlas was picked whatever the target.)
                         matched = False
                         if target_vid and vins:
+                            target_vin = getattr(self, "_vehicle_vins", {}).get(target_vid)
                             for i, vin_elem in enumerate(vins):
                                 vin_text = vin_elem[3].get("text", "")
-                                if target_vid[:8] in vin_text:
+                                if target_vin and target_vin in vin_text:
                                     if i < len(cards):
                                         tap_card = cards[i]
                                         matched = True
@@ -10555,6 +10583,8 @@ fi
                 with self._lock:
                     for v in data["vehicles"]:
                         gvid = v.get("vehicleId")
+                        if gvid and v.get("vin"):
+                            self._vehicle_vins[gvid] = v["vin"]
                         if gvid and gvid not in self.vehicle_ids:
                             self.vehicle_ids.append(gvid)
                             log.info("GARAGE: Discovered vehicle %s (%s)",
@@ -12592,10 +12622,16 @@ fi
                                    self._app_restart_time)
 
     def _seconds_to_planned_restart(self):
-        """Seconds until the next planned restart, or None without a plan."""
-        coming = self._next_planned_restart()
-        if coming is None:
+        """Seconds until the keepalive should next look at restarting the
+        app at its planned time of day: on the planned days, and on every
+        day while memory is watched (see _quiet_time_slot).  None when
+        there is neither."""
+        days = self._app_restart_days
+        if self._app_restart_on_low_memory:
+            days = frozenset(range(7))
+        if not days:
             return None
+        coming = _restart_slot_after(datetime.now(), days, self._app_restart_time)
         return (coming - datetime.now()).total_seconds()
 
     def _planned_restart_slot(self, now):
@@ -12620,6 +12656,28 @@ fi
                          slot.strftime("%a %H:%M"), PLANNED_RESTART_WINDOW_HOURS,
                          coming.strftime("%a %Y-%m-%d %H:%M") if coming else "none")
             self._planned_restart_handled = slot
+            return None
+        return slot
+
+    def _quiet_time_slot(self, now):
+        """Today's planned time of day, while it is due for a look at the
+        app's memory: from that time on, for PLANNED_RESTART_WINDOW_HOURS,
+        until it has been dealt with.  None otherwise, and when memory is
+        not watched.
+
+        The planned time is the quiet hour the user picked.  A heap that
+        is filling up (APP_HEAP_QUIET_RESTART_PCT) gets its restart then,
+        on any day of the week, so that it does not come at some hour of
+        the day when memory has become tight.
+        """
+        if not self._app_restart_on_low_memory:
+            return None
+        slot = _restart_slot_at_or_before(now, frozenset(range(7)),
+                                          self._app_restart_time)
+        if slot is None or slot == self._quiet_time_handled:
+            return None
+        if now - slot > timedelta(hours=PLANNED_RESTART_WINDOW_HOURS):
+            self._quiet_time_handled = slot
             return None
         return slot
 
@@ -12665,6 +12723,7 @@ fi
                 report["java_heap_pct"] = round(
                     mem["java_heap_mb"] * 100 / mem["java_heap_limit_mb"], 1)
             report["tight"] = _app_memory_tight(mem)
+            report["filling"] = _app_memory_filling(mem)
         report.update({
             "planned_restart": self._app_restart_plan(),
             "next_planned_restart": (coming.isoformat(timespec="seconds")
@@ -12713,8 +12772,10 @@ fi
         The same steps as a recovery (_wake_app_full_restart: stop, start,
         attach Frida, back to the car's screen), but nothing has failed:
         it is not counted as a recovery attempt, and the Frida detach it
-        causes is expected.  The app is brought back to the car it was
-        showing, so the rotation carries on where it was.
+        causes is expected.  The app is asked back to the car it was
+        showing (it may come up on the list of cars), so that the rotation
+        carries on where it was.  Should it come up on another car, the
+        rotation goes on from that one (see _car_on_screen).
 
         reason: "schedule", "memory" or "command"; why: the same in words
         for the log.  Returns True when the app is back with Frida
@@ -12773,8 +12834,9 @@ fi
         restart is due.
 
         A restart is due when one was asked for (vw/cmd/app_restart), at
-        the planned times, and when memory is tight.  Returns True when
-        the app was restarted; the cycle ends there.
+        the planned times, at the planned time of day on any day once the
+        app's heap is filling up, and at once when memory is tight.
+        Returns True when the app was restarted; the cycle ends there.
         """
         now = datetime.now()
         mem = None
@@ -12785,6 +12847,7 @@ fi
             mem = self._report_app_memory()
 
         reason = why = None
+        tight_now = False
         if self._app_restart_requested:
             reason, why = "command", "asked for by command"
         else:
@@ -12800,14 +12863,33 @@ fi
                              slot.strftime("%a %H:%M"),
                              mem["started_at"].strftime("%H:%M"))
                     self._planned_restart_handled = slot
+                    self._quiet_time_handled = slot
                 elif mem["uptime_s"] < APP_RESTART_MIN_APP_AGE_MIN * 60:
                     log.info("APP_RESTART: the restart planned for %s is "
                              "left out — the app was started only %d "
                              "minutes ago", slot.strftime("%a %H:%M"),
                              mem["uptime_s"] // 60)
                     self._planned_restart_handled = slot
+                    self._quiet_time_handled = slot
                 else:
                     reason, why = "schedule", "planned for %s" % slot.strftime("%a %H:%M")
+            quiet = self._quiet_time_slot(now) if reason is None else None
+            if quiet is not None:
+                # The quiet time of day: restart now if the heap is filling
+                # up, whatever day it is.
+                if mem is None:
+                    mem = self._read_app_memory()
+                if mem is None:
+                    return False  # the next cycle looks again
+                filling = _app_memory_filling(mem)
+                if (filling
+                        and mem["uptime_s"] >= APP_RESTART_MIN_APP_AGE_MIN * 60
+                        and (self._last_memory_restart is None
+                             or now - self._last_memory_restart
+                             >= timedelta(hours=APP_MEMORY_RESTART_GAP_HOURS))):
+                    reason, why = "memory", "memory is filling up: " + filling
+                else:
+                    self._quiet_time_handled = quiet
             if reason is None and mem is not None and self._app_restart_on_low_memory:
                 tight = _app_memory_tight(mem)
                 if tight:
@@ -12822,6 +12904,7 @@ fi
                                      % self._last_memory_restart.strftime("%H:%M"))
                     if held_back is None:
                         reason, why = "memory", "memory is tight: " + tight
+                        tight_now = True
                     elif (self._memory_held_logged is None
                           or now - self._memory_held_logged
                           >= timedelta(hours=APP_MEMORY_RESTART_GAP_HOURS)):
@@ -12838,7 +12921,7 @@ fi
                 self._app_restart_waiting = (reason, blocked)
                 log.info("APP_RESTART: a restart of the VW app is due (%s) "
                          "but %s — waiting", why, blocked)
-            if reason == "memory":
+            if tight_now:
                 # Look again with the next cycle, not in half an hour.
                 self._last_app_memory_check = None
             return False
@@ -12848,10 +12931,13 @@ fi
             mem = self._read_app_memory()  # for the before and after figures
         self._restart_app(reason, why, mem)
         # Whatever the restart was for, it also does for a planned one
-        # that is due.
+        # that is due, and for today's look at a filling heap.
         slot = self._planned_restart_slot(datetime.now())
         if slot is not None:
             self._planned_restart_handled = slot
+        quiet = self._quiet_time_slot(datetime.now())
+        if quiet is not None:
+            self._quiet_time_handled = quiet
         return True
 
     # ── Keep-alive loop ─────────────────────────────────────────────

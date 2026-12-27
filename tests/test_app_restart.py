@@ -26,7 +26,7 @@ HELPERS = (
     "_parse_restart_days", "_parse_restart_time", "_restart_slot_at_or_before",
     "_restart_slot_after", "_parse_elapsed", "_parse_heap_size_mb",
     "_parse_heap_limit_mb", "_parse_app_memory", "_describe_app_memory",
-    "_app_memory_tight",
+    "_app_memory_tight", "_app_memory_filling",
 )
 
 
@@ -235,6 +235,8 @@ class WhatThePhoneSays(unittest.TestCase):
             R["_describe_app_memory"](mem),
             "up 21.1 h, 605 MB, Java heap 55 of 512 MB (10%), 41 activities, "
             "phone has 4674 of 7700 MB free")
+        mem["activities"] = 1
+        self.assertIn(", 1 activity, ", R["_describe_app_memory"](mem))
 
 
 class WhenMemoryIsTight(unittest.TestCase):
@@ -245,6 +247,7 @@ class WhenMemoryIsTight(unittest.TestCase):
         return R["_app_memory_tight"](base)
 
     def test_the_settings_these_tests_assume(self):
+        self.assertEqual(R["APP_HEAP_QUIET_RESTART_PCT"], 50)
         self.assertEqual(R["APP_HEAP_RESTART_PCT"], 75)
         self.assertEqual(R["PHONE_MEMORY_LOW_PCT"], 10)
         self.assertEqual(R["APP_SHARE_OF_PHONE_PCT"], 15)
@@ -262,6 +265,15 @@ class WhenMemoryIsTight(unittest.TestCase):
 
     def test_no_known_limit_nothing_to_compare_with(self):
         self.assertIsNone(self.tight(java_heap_mb=2000.0, java_heap_limit_mb=None))
+        self.assertIsNone(R["_app_memory_filling"](
+            {"java_heap_mb": 2000.0, "java_heap_limit_mb": None}))
+
+    def test_filling_up_is_half_of_the_limit(self):
+        filling = R["_app_memory_filling"]
+        self.assertIsNone(filling({"java_heap_mb": 255.9, "java_heap_limit_mb": 512}))
+        self.assertEqual(filling({"java_heap_mb": 256.0, "java_heap_limit_mb": 512}),
+                         "its Java heap is at 50% of its 512 MB limit")
+        self.assertIsNone(filling({}))
 
     def test_a_phone_short_of_memory_with_the_app_holding_a_good_part(self):
         self.assertEqual(

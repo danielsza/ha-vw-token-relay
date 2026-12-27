@@ -23,7 +23,7 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
   - [APatch](https://github.com/bmax121/APatch) for root (patches `boot.img` kernel — hides root at kernel level, no Zygisk/PIF needed). **Magisk is NOT recommended** — Zygisk is broken on some devices (confirmed broken on MediaTek Helio G37 / Android 15), and without Zygisk, PIF can't inject, so GMS detects root and PI drops to BASIC after the GMS attestation cache refreshes.
   - myVW app installed and logged in
   - USB debugging enabled
-  - Frida server on the phone in the same version as the Frida client inside the add-on: `frida-server-17.32.2-android-arm64` as of v1.61.15. The add-on compares the two at every start and, when they differ, downloads the matching arm64 server and pushes it to the phone itself
+  - Frida server on the phone in the same version as the Frida client inside the add-on: `frida-server-17.32.2-android-arm64` as of v1.61.16. The add-on compares the two at every start and, when they differ, downloads the matching arm64 server and pushes it to the phone itself
 - USB connection from phone to HA host
 - Mosquitto MQTT broker on HA
 
@@ -36,7 +36,7 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
 - Follows the car the app is actually showing (the one it sends requests for), so a car that comes back on screen with an older token, or an app that reopens on the other car, is noticed and its token renewed when it runs out. `vw/pipeline_health` reports it as `on_screen`
 - A swap brings a new token only to a car whose token has run out, so after something else put a car on screen (a remote start, a restart) the next car's turn waits until its token has run out; both cars hold a valid token in the meantime
 - Force-restarts the app only once a token that should be valid has been expired for 5 minutes
-- Restarts the app on purpose at set times (Sundays at 03:00 unless set otherwise) and when the app comes close to running out of memory, because the app keeps a little more memory with every reopen. See [Planned restart of the VW app](#planned-restart-of-the-vw-app)
+- Restarts the app on purpose at set times (Sundays at 03:00 unless set otherwise) and when its memory fills up, because the app keeps a little more memory with every reopen. See [Planned restart of the VW app](#planned-restart-of-the-vw-app)
 - Auto-recovers from Frida crashes, silent detaches, ADB disconnects, and app restarts
 - Reports its state on `vw/pipeline_health` (retained JSON: `status` is `healthy`, `degraded`, `critical`, `dead`, `maintenance` or `auto_paused`, plus `frida`, `tokens_valid`, `on_screen`, token age and failure counters) and the expiry of every token it holds on `vw/tokens`
 - Pauses itself after 10 failed logins in a row instead of hammering VW's login. It first checks whether Play Store is still signed in (`vw/playstore_health`); if not, it tries to sign it in again and, when that does not help, clears the data of Google Play services and reboots the phone. Only after that does it stop, and it says so on `vw/auto_paused`, `vw/maintenance` and `vw/notify`. `vw/cmd/resume` or the web remote starts it again, and the pause also ends by itself once the app has logged in again
@@ -154,18 +154,22 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 | `log_level` | Log verbosity: info, debug, warning, error |
 | `app_restart_days` | Days on which the VW app is restarted: `sun` (default), several like `mon,thu`, or `daily`. `off` for no planned restart |
 | `app_restart_time` | Time of day for that restart, `HH:MM` in Home Assistant's time zone (default: `03:00`) |
-| `app_restart_on_low_memory` | Also restart the app when it comes close to running out of memory (default: on) |
+| `app_restart_on_low_memory` | Also restart the app when its memory fills up: at that time of day once it is half full, at once when it is nearly full (default: on) |
 
 ### Planned restart of the VW app
 
 The relay reopens the VW app every half hour to renew the global token, and the app does not let go of the screen it was showing: on 27 December 2026, 20 hours into one run of the app, it held one more Activity with about 100 views after each reopen (none after a vehicle swap) and had grown from 439 MB to about 550 MB. Up to v1.61.11 that never added up, because the keepalive restarted the app every half hour anyway. Now that the app runs for days, the relay restarts it on purpose:
 
-- **At set times.** `app_restart_days` and `app_restart_time`, by default Sundays at 03:00. The restart takes about a minute; the tokens the relay holds stay valid through it, the app comes back to the car it was showing and the rotation carries on. It is not a recovery: nothing is counted as a failure and `vw/pipeline_health` stays `healthy`.
-- **When memory is tight** (`app_restart_on_low_memory`). Every 30 minutes the relay reads the app's memory from the phone. It restarts the app when the Java heap in use reaches 75% of the most Android lets the app have (512 MB on the reference phone; at 100% the app would crash), or when the phone has 10% or less of its memory left while the app holds at least 15% of it. At most one such restart in 6 hours, and none for an app that was started less than an hour ago, so a phone that is short of memory for another reason does not get the app restarted over and over.
+- **At set times.** `app_restart_days` and `app_restart_time`, by default Sundays at 03:00. The restart takes about a minute; the tokens the relay holds stay valid through it, the relay takes the app back to the car it was showing, and the rotation carries on. (Should the app come up on the other car by itself, the rotation goes on from that one.) It is not a recovery: nothing is counted as a failure and `vw/pipeline_health` stays `healthy`.
+- **When memory fills up** (`app_restart_on_low_memory`). Every 30 minutes the relay reads the app's memory from the phone. The app gains about 1.3 MB of Java heap with every reopen, some 60 MB a day (11 MB three minutes after a start, 61 MB after 21.7 hours), and Android lets it have 512 MB on the reference phone; at 100% it would crash. So:
+  - once the heap in use has reached **50%** of that limit, the app is restarted at the planned time of day on whatever day it is. With the default plan and the rate above that is Sundays and about once more in the middle of the week, always at 03:00;
+  - when memory is **tight**, the app is restarted at once: the heap at 75% of its limit, or the phone with 10% or less of its memory left while the app holds at least 15% of it.
 
-A restart waits while the relay is paused and while a remote start, a login, a recovery or a climate command is running. A planned restart that cannot be done within 2 hours of its time is dropped until the next planned time, so it never moves into the day; it is also left out when the app was started less than an hour before, or restarted for another reason in the meantime.
+  At most one restart for memory in 6 hours, and none for an app that was started less than an hour ago, so a phone that is short of memory for another reason does not get the app restarted over and over.
 
-- `vw/app_memory` (retained, every 30 minutes): the app's process (`pid`, `started_at`, `uptime_h`), its memory (`rss_mb`, `pss_mb`, `java_heap_mb`, `java_heap_limit_mb`, `java_heap_pct`, `activities`), the phone's (`phone_available_mb`, `phone_total_mb`), `tight` (why a restart is called for, or `null`), the plan (`planned_restart`, `next_planned_restart`, `restart_when_tight`) and `last_restart`
+A restart waits while the relay is paused and while a remote start, a login, a recovery or a climate command is running. One that is due at the planned time of day and cannot be done within 2 hours is dropped until the next time, so it never moves into the day; it is also left out when the app was started less than an hour before, or restarted for another reason in the meantime.
+
+- `vw/app_memory` (retained, every 30 minutes): the app's process (`pid`, `started_at`, `uptime_h`), its memory (`rss_mb`, `pss_mb`, `java_heap_mb`, `java_heap_limit_mb`, `java_heap_pct`, `activities`), the phone's (`phone_available_mb`, `phone_total_mb`), `filling` and `tight` (why a restart is called for at the planned time of day or at once, or `null`), the plan (`planned_restart`, `next_planned_restart`, `restart_when_tight`) and `last_restart`
 - `vw/app_restart` (retained): the last restart on purpose, with `reason` (`schedule`, `memory` or `command`), `why`, `at`, `took_s`, `ok` and the app's memory before and after
 - `vw/cmd/app_restart` with `now` restarts the app at the keepalive's next cycle, `status` publishes `vw/app_memory` at once
 

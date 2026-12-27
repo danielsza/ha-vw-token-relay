@@ -76,17 +76,19 @@ REAL_METHODS = (
     "_publish_pipeline_health",
     # the planned restart of the app and its memory (v1.61.15)
     "_app_restart_plan", "_next_planned_restart", "_seconds_to_planned_restart",
-    "_planned_restart_slot", "_publish_app_memory", "_report_app_memory",
-    "_app_restart_blocked", "_restart_app", "_app_restart_check",
+    "_planned_restart_slot", "_quiet_time_slot", "_publish_app_memory",
+    "_report_app_memory", "_app_restart_blocked", "_restart_app",
+    "_app_restart_check",
 )
 # Module-level functions and settings the methods above use.
 REAL_HELPERS = (
     "_restart_slot_at_or_before", "_restart_slot_after", "_describe_app_memory",
-    "_app_memory_tight",
+    "_app_memory_tight", "_app_memory_filling",
 )
 REAL_SETTINGS = (
     "PLANNED_RESTART_WINDOW_HOURS", "APP_RESTART_MIN_APP_AGE_MIN",
-    "APP_MEMORY_CHECK_MINUTES", "APP_HEAP_RESTART_PCT", "PHONE_MEMORY_LOW_PCT",
+    "APP_MEMORY_CHECK_MINUTES", "APP_HEAP_RESTART_PCT", "APP_HEAP_QUIET_RESTART_PCT",
+    "PHONE_MEMORY_LOW_PCT",
     "APP_SHARE_OF_PHONE_PCT", "APP_MEMORY_RESTART_GAP_HOURS", "_WEEKDAY_NAMES",
 )
 
@@ -222,6 +224,7 @@ class Phone:
         self._app_restart_time = tuple(restart_time)
         self._app_restart_on_low_memory = restart_when_tight
         self._planned_restart_handled = None
+        self._quiet_time_handled = None
         self._app_restart_requested = False
         self._app_restart_running = False
         self._app_restart_waiting = None
@@ -1190,6 +1193,83 @@ class ThePlannedRestartOfTheApp(unittest.TestCase):
         self.assertEqual([m["running"] for m in phone.app_memory], [False, False])
 
 
+class AHeapThatIsFillingUp(unittest.TestCase):
+    """The app gains about 1.3 MB of Java heap with every reopen, some 60 MB
+    a day, of the 512 MB it may have.  Once it is half full it is restarted
+    at the planned time of day, whatever day it is, so that the restart
+    does not come at some hour of the day when memory has become tight."""
+
+    LEAK = 1.3
+
+    def test_it_is_restarted_at_the_planned_time_of_day_on_any_day(self):
+        phone = Phone(leak_mb=self.LEAK, restart_days=SUNDAY).run(minutes=21 * DAY)
+        done = _done(phone)
+        # Sundays as planned, and the Thursdays in between: by then the
+        # heap has passed half of its limit.
+        self.assertEqual([(r["at"][:16], r["reason"]) for r in done], [
+            ("2026-12-27T03:00", "schedule"), ("2026-12-31T03:00", "memory"),
+            ("2027-01-03T03:00", "schedule"), ("2027-01-07T03:00", "memory"),
+            ("2027-01-10T03:00", "schedule"), ("2027-01-14T03:00", "memory"),
+        ])
+        for restart in done:
+            if restart["reason"] == "memory":
+                self.assertTrue(restart["why"].startswith("memory is filling up"), restart)
+                self.assertGreaterEqual(restart["java_heap_mb_before"], 256)
+        self.assertLess(phone.peak_heap_mb, 512 * 0.75)      # never tight
+        self.assertEqual(phone.count("restart"), len(done))
+        self.assertEqual(set(phone.health), {"healthy"})
+
+    def test_also_without_planned_days(self):
+        phone = Phone(leak_mb=self.LEAK, restart_days=()).run(minutes=14 * DAY)
+        done = _done(phone)
+        self.assertGreaterEqual(len(done), 3)
+        for restart in done:
+            self.assertEqual(restart["at"][11:16], "03:00")
+            self.assertEqual(restart["reason"], "memory")
+        self.assertLess(phone.peak_heap_mb, 512 * 0.75)
+
+    def test_at_the_time_of_day_that_was_set(self):
+        phone = Phone(leak_mb=self.LEAK, restart_days=(),
+                      restart_time=(4, 30)).run(minutes=6 * DAY)
+        self.assertEqual({r["at"][11:16] for r in _done(phone)}, {"04:30"})
+
+    def test_without_the_memory_check_only_the_plan_restarts_it(self):
+        phone = Phone(leak_mb=self.LEAK, restart_days=SUNDAY,
+                      restart_when_tight=False).run(minutes=15 * DAY)
+        self.assertEqual({r["reason"] for r in _done(phone)}, {"schedule"})
+        # ... and a week is then about as long as the heap lasts.
+        self.assertGreater(phone.peak_heap_mb, 512 * 0.85)
+
+    def test_below_half_it_is_left_alone(self):
+        phone = Phone(leak_mb=self.LEAK, restart_days=()).run(minutes=3 * DAY)
+        self.assertEqual(phone.app_restarts, [])             # 227 MB by then
+        self.assertEqual(phone.app_memory[-1]["filling"], None)
+
+    def test_it_waits_for_a_remote_start_like_any_other(self):
+        phone = Phone(leak_mb=self.LEAK, restart_days=())
+        phone._ui_rst_lock.acquire()
+        thursday_3am = 5 * DAY + SAT_3AM
+
+        def finish(phone):
+            if phone._ui_rst_lock.locked() and phone._minute() >= thursday_3am + 20:
+                phone._ui_rst_lock.release()
+        _hook(phone, finish).run(minutes=thursday_3am + 60)
+        done = _done(phone)
+        self.assertEqual(len(done), 1)
+        self.assertAlmostEqual(done[0]["minute"], thursday_3am + 22.5, delta=2.5)
+
+    def test_a_cycle_lands_on_the_planned_time_every_day(self):
+        watched = Phone(restart_days=SUNDAY)
+        self.assertEqual(watched._seconds_to_planned_restart(), 2 * 3600)
+        self.assertEqual(watched._next_planned_restart(),
+                         START + timedelta(minutes=SUN_3AM))
+        plan_only = Phone(restart_days=SUNDAY, restart_when_tight=False)
+        self.assertEqual(plan_only._seconds_to_planned_restart(), 26 * 3600)
+        neither = Phone(restart_days=(), restart_when_tight=False)
+        self.assertIsNone(neither._seconds_to_planned_restart())
+        self.assertIsNone(neither._next_planned_restart())
+
+
 class WhatHoldsARestartBack(unittest.TestCase):
     def test_nothing_does_on_a_quiet_phone(self):
         phone = Phone()
@@ -1239,7 +1319,10 @@ class MemoryRunningOut(unittest.TestCase):
         self.assertEqual([r["reason"] for r in done], ["memory"] * 3)
         self.assertLess(phone.peak_heap_mb, 512 * 0.80)
         for restart in done:
+            # 8 MB per reopen is 380 MB a day: tight long before 03:00.
+            self.assertTrue(restart["why"].startswith("memory is tight"), restart)
             self.assertIn("Java heap is at 7", restart["why"])
+            self.assertNotEqual(restart["at"][11:16], "03:00")
             self.assertGreaterEqual(restart["java_heap_mb_before"], 384)
             self.assertEqual(restart["java_heap_mb_after"], 40)
         self.assertEqual(phone.count("restart"), 3)

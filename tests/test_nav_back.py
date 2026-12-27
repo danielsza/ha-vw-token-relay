@@ -92,5 +92,100 @@ class NavBackTests(unittest.TestCase):
         self.assertTrue([c for c in phone.commands if "keyevent BACK" in c])
 
 
+BUZZ = "702b3cc5-0000-0000-0000-000000000000"
+ATLAS = "90bf07c5-0000-0000-0000-000000000000"
+BUZZ_VIN, ATLAS_VIN = "WVGBUZZ0000000001", "1V2ATLAS000000002"
+GARAGE = (
+    '<hierarchy>'
+    '<node package="{vw}" resource-id="{vw}:id/vehicleNameTextView" '
+    'text="2025 ID. Buzz 1st Edition" bounds="[80,343][596,398]"/>'
+    '<node package="{vw}" resource-id="{vw}:id/vehicleVinTextView" '
+    'text="{buzz}" bounds="[80,398][456,441]"/>'
+    '<node package="{vw}" resource-id="{vw}:id/vehicleNameTextView" '
+    'text="2024 Atlas" bounds="[80,981][305,1036]"/>'
+    '<node package="{vw}" resource-id="{vw}:id/vehicleVinTextView" '
+    'text="{atlas}" bounds="[80,1036][440,1079]"/>'
+    '</hierarchy>').format(vw=VW, buzz=BUZZ_VIN, atlas=ATLAS_VIN)
+# The same list as the app draws it today (2026.10, Jetpack Compose): no
+# resource ids, each car a clickable view around its name and its VIN.
+GARAGE_COMPOSE = (
+    '<hierarchy>'
+    '<node package="{vw}" class="android.view.View" resource-id="" '
+    'clickable="true" bounds="[40,288][1040,916]">'
+    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
+    'text="2025 ID. Buzz 1st Edition" bounds="[80,343][596,398]"/>'
+    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
+    'text="{buzz}" bounds="[80,398][456,441]"/>'
+    '</node>'
+    '<node package="{vw}" class="android.view.View" resource-id="" '
+    'clickable="true" bounds="[40,916][1040,1544]">'
+    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
+    'text="2024 Atlas" bounds="[80,981][305,1036]"/>'
+    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
+    'text="{atlas}" bounds="[80,1036][440,1079]"/>'
+    '</node>'
+    '</hierarchy>').format(vw=VW, buzz=BUZZ_VIN, atlas=ATLAS_VIN)
+
+
+class TheCarPickedInTheListOfCars(unittest.TestCase):
+    """An app that comes up on the list of cars (after a restart, now and
+    then after a reopen) is taken to the car that was asked for."""
+
+    def _pick(self, target, vins=None, screen=GARAGE):
+        ns = {
+            "VW_PACKAGE": VW,
+            "VW_DASHBOARD_TEXTS": ("Vehicle location",),
+            "log": mock.Mock(),
+            "time": types.SimpleNamespace(sleep=lambda _s: None),
+            "subprocess": types.SimpleNamespace(run=lambda *a, **k: None),
+        }
+        find = _load("_find_ui_elements", {"log": mock.Mock()})
+        compose = _load("_find_compose_vehicle_cards", {"log": mock.Mock()})
+        tapped = []
+        relay = types.SimpleNamespace(
+            vw_spin="",
+            _vehicle_vins={BUZZ: BUZZ_VIN, ATLAS: ATLAS_VIN} if vins is None else vins,
+            _adb_check=lambda: True,
+            _adb_tap=lambda x, y, label="": tapped.append(label),
+            _get_foreground_activity=lambda: VW + "/com.vw.myVW.activities.ForcedGarageActivity",
+            _get_valid_token=lambda *a, **k: None,
+            _dismiss_vw_alert_dialogs=lambda **k: None,
+            _dismiss_vw_interstitials=lambda **k: None,
+            _dump_ui_xml=lambda: screen,
+        )
+        relay._find_ui_elements = lambda *a, **k: find(relay, *a, **k)
+        relay._find_compose_vehicle_cards = lambda xml: compose(relay, xml)
+        self.assertTrue(_load("_navigate_to_vehicle", ns)(relay, target_vid=target))
+        self.assertEqual(len(tapped), 1)
+        return tapped[0]
+
+    SCREENS = (("with resource ids", GARAGE), ("as the app draws it today", GARAGE_COMPOSE))
+
+    def test_the_car_that_was_asked_for(self):
+        for name, screen in self.SCREENS:
+            with self.subTest(name):
+                self.assertIn("Buzz", self._pick(BUZZ, screen=screen))
+                self.assertIn("Atlas", self._pick(ATLAS, screen=screen))
+
+    def test_the_atlas_when_none_was_asked_for(self):
+        for name, screen in self.SCREENS:
+            with self.subTest(name):
+                self.assertIn("Atlas", self._pick(None, screen=screen))            # as before
+
+    def test_the_atlas_while_the_cars_vin_is_not_known_yet(self):
+        for name, screen in self.SCREENS:
+            with self.subTest(name):
+                self.assertIn("Atlas", self._pick(BUZZ, vins={}, screen=screen))   # as before
+
+    def test_the_list_as_the_app_draws_it_today_is_read_like_the_phone_showed_it(self):
+        # 2026-12-27 14:15:26 on the phone: "Card '2025 ID. Buzz 1st
+        # Edition' ... at (540,602)", "Card '2024 Atlas' ... at (540,1230)".
+        compose = _load("_find_compose_vehicle_cards", {"log": mock.Mock()})
+        cards, vins = compose(None, GARAGE_COMPOSE)
+        self.assertEqual([(c[0], c[1], c[3]["text"]) for c in cards],
+                         [(540, 602, "2025 ID. Buzz 1st Edition"), (540, 1230, "2024 Atlas")])
+        self.assertEqual([v[3]["text"] for v in vins], [BUZZ_VIN, ATLAS_VIN])
+
+
 if __name__ == "__main__":
     unittest.main()
