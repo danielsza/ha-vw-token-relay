@@ -108,23 +108,31 @@ GARAGE = (
     '</hierarchy>').format(vw=VW, buzz=BUZZ_VIN, atlas=ATLAS_VIN)
 # The same list as the app draws it today (2026.10, Jetpack Compose): no
 # resource ids, each car a clickable view around its name and its VIN.
+# The views and their bounds are the ones the phone gave on 2026-12-27
+# at 14:43:25, with the title and the "Add" button of that screen.
+def _view(bounds, inside=""):
+    return ('<node package="%s" class="android.view.View" resource-id="" '
+            'clickable="true" bounds="%s">%s</node>' % (VW, bounds, inside))
+
+
+def _text(text, bounds):
+    return ('<node package="%s" class="android.widget.TextView" '
+            'resource-id="" clickable="false" text="%s" bounds="%s"/>'
+            % (VW, text, bounds))
+
+
 GARAGE_COMPOSE = (
     '<hierarchy>'
-    '<node package="{vw}" class="android.view.View" resource-id="" '
-    'clickable="true" bounds="[40,288][1040,916]">'
-    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
-    'text="2025 ID. Buzz 1st Edition" bounds="[80,343][596,398]"/>'
-    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
-    'text="{buzz}" bounds="[80,398][456,441]"/>'
-    '</node>'
-    '<node package="{vw}" class="android.view.View" resource-id="" '
-    'clickable="true" bounds="[40,916][1040,1544]">'
-    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
-    'text="2024 Atlas" bounds="[80,981][305,1036]"/>'
-    '<node package="{vw}" class="android.widget.TextView" resource-id="" '
-    'text="{atlas}" bounds="[80,1036][440,1079]"/>'
-    '</node>'
-    '</hierarchy>').format(vw=VW, buzz=BUZZ_VIN, atlas=ATLAS_VIN)
+    + _view("[50,123][170,243]")
+    + _text("Garage", "[467,155][613,210]")
+    + _view("[930,123][1050,243]", _text("Add", "[950,155][1030,210]"))
+    + _view("[40,303][1040,901]",
+            _text("2025 ID. Buzz 1st Edition", "[80,343][596,398]")
+            + _text(BUZZ_VIN, "[80,398][456,441]"))
+    + _view("[40,941][1040,1520]",
+            _text("2024 Atlas", "[80,981][305,1036]")
+            + _text(ATLAS_VIN, "[80,1036][440,1079]"))
+    + '</hierarchy>')
 
 
 class TheCarPickedInTheListOfCars(unittest.TestCase):
@@ -178,7 +186,7 @@ class TheCarPickedInTheListOfCars(unittest.TestCase):
                 self.assertIn("Atlas", self._pick(BUZZ, vins={}, screen=screen))   # as before
 
     def test_the_list_as_the_app_draws_it_today_is_read_like_the_phone_showed_it(self):
-        # 2026-12-27 14:15:26 on the phone: "Card '2025 ID. Buzz 1st
+        # 2026-12-27 14:15:26 in the relay's log: "Card '2025 ID. Buzz 1st
         # Edition' ... at (540,602)", "Card '2024 Atlas' ... at (540,1230)".
         compose = _load("_find_compose_vehicle_cards", {"log": mock.Mock()})
         cards, vins = compose(None, GARAGE_COMPOSE)
