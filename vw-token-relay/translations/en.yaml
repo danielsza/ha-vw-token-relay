@@ -1,0 +1,17 @@
+configuration:
+  app_restart_days:
+    name: Restart the VW app on these days
+    description: >-
+      The VW app piles up memory while it runs, so the relay restarts it at
+      set times. Give the days as sun, or several like mon,thu, or daily.
+      off means no planned restart.
+  app_restart_time:
+    name: Restart the VW app at this time
+    description: >-
+      Time of day for the planned restart, as HH:MM in Home Assistant's time
+      zone, for example 03:00.
+  app_restart_on_low_memory:
+    name: Restart the VW app when its memory runs low
+    description: >-
+      Between the planned restarts, restart the app when it comes close to
+      running out of memory, before it crashes.

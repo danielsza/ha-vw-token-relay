@@ -15,8 +15,11 @@ VW_SPIN=$(jq -r '.vw_spin // empty' "$OPTIONS")
 GOOGLE_EMAIL=$(jq -r '.google_email // empty' "$OPTIONS")
 GOOGLE_PASSWORD=$(jq -r '.google_password // empty' "$OPTIONS")
 LOG_LEVEL=$(jq -r '.log_level' "$OPTIONS")
-VNC_ENABLED=$(jq -r '.vnc_enabled // true' "$OPTIONS")
-VNC_PASSWORD=$(jq -r '.vnc_password // empty' "$OPTIONS")
+# Planned restart of the VW app (see the README).  "//" would also replace
+# an explicit false, hence the longer form for the on/off option.
+APP_RESTART_DAYS=$(jq -r '.app_restart_days // "sun"' "$OPTIONS")
+APP_RESTART_TIME=$(jq -r '.app_restart_time // "03:00"' "$OPTIONS")
+APP_RESTART_ON_LOW_MEMORY=$(jq -r 'if .app_restart_on_low_memory == false then "false" else "true" end' "$OPTIONS")
 
 # ── Persist ADB keys across ALL addon lifecycle events ──
 # /data/.android/ survives restarts/rebuilds but is WIPED on uninstall.
@@ -76,22 +79,10 @@ echo "PIF auto-updater: DISABLED (manual via vw/cmd/update_pif)"
 # reboot can never kill an already-running frida-server.
 
 # ── Web Remote Viewer ──
-# Serves phone remote control UI on ingress port (replaces old VNC + file server)
+# Serves the phone remote control UI on the ingress port
 mkdir -p /share/vw-relay
 /opt/venv/bin/python3 /opt/web_remote.py &
 echo "Web Remote: Phone viewer on :8099 (ingress)"
-
-# ── Persist boot images from /share/ to /data/ ──
-# /share/ may not survive container restarts; /data/ does.
-(
-    while true; do
-        if [ -f "/share/new-boot.img" ]; then
-            cp /share/new-boot.img /data/new-boot.img 2>/dev/null && \
-                echo "Boot image persisted: /share/ -> /data/"
-        fi
-        sleep 10
-    done
-) &
 
 echo "============================================="
 echo "  VW Token Relay — Starting"
@@ -101,12 +92,16 @@ echo "  Topic: ${MQTT_TOPIC}"
 echo "  VW Package: ${VW_PACKAGE}"
 echo "  Log Level: ${LOG_LEVEL}"
 echo "  Web Remote: :8099 (ingress)"
+echo "  VW app restart: ${APP_RESTART_DAYS:-off} at ${APP_RESTART_TIME}, when memory is tight: ${APP_RESTART_ON_LOW_MEMORY}"
 echo "============================================="
 
 # Export config for the relay script to pick up
 export VW_PACKAGE="${VW_PACKAGE}"
 export BASE_URL="${BASE_URL}"
 export LOG_LEVEL="${LOG_LEVEL}"
+export APP_RESTART_DAYS="${APP_RESTART_DAYS}"
+export APP_RESTART_TIME="${APP_RESTART_TIME}"
+export APP_RESTART_ON_LOW_MEMORY="${APP_RESTART_ON_LOW_MEMORY}"
 export PYTHONUNBUFFERED=1
 
 # Ensure ADB uses our persistent key for device authentication
@@ -124,575 +119,6 @@ CMD="${CMD} --mqtt-port ${MQTT_PORT}"
 [ -n "${GOOGLE_EMAIL}" ] && CMD="${CMD} --google-email ${GOOGLE_EMAIL}"
 [ -n "${GOOGLE_PASSWORD}" ] && CMD="${CMD} --google-password ${GOOGLE_PASSWORD}"
 
-# ── VNC Server (droidVNC-NG) ──
-VNC_PKG="net.christianbeier.droidvnc_ng"
-VNC_APK_CACHE="/share/.vw-relay/droidvnc-ng.apk"
-VNC_ACCESS_KEY="vwrelay_vnc_local"
-
-setup_vnc() {
-    if [ "${VNC_ENABLED}" != "true" ]; then
-        echo "VNC: Disabled in config"
-        return 0
-    fi
-
-    echo "VNC: Setting up droidVNC-NG..."
-
-    # 1) Install or update APK — check version, force update if < 2.1.0
-    vnc_install_if_needed
-
-    # 2) Set up accessibility service and wait for it to connect
-    VNC_A11Y_CONNECTED=false
-    vnc_setup_accessibility
-
-    # 3) Accessibility binding is optional — it enables input (touch/keyboard).
-    #    Screen capture uses MediaProjection (VirtualDisplay) which does NOT need
-    #    InputService. If a11y didn't bind, VNC will show the screen but input
-    #    may not work. That's acceptable for monitoring.
-    if [ "${VNC_A11Y_CONNECTED}" = "false" ]; then
-        echo "VNC: InputService did NOT bind — input may be limited"
-        echo "VNC: Screen capture will use MediaProjection (no a11y needed)"
-    fi
-
-    # 4) Grant ALL permissions
-    vnc_grant_permissions
-
-    # 5) Deploy config via SharedPreferences
-    vnc_deploy_config
-
-    # 6) Wake screen
-    wake_screen
-
-    # 7) Start VNC server using MediaProjection for screen capture.
-    #    MediaProjection uses a VirtualDisplay — no InputService needed for capture.
-    #    The bypass flow accepts the system's MediaProjection consent dialog via ADB.
-    echo "VNC: Starting VNC server (MediaProjection mode, a11y=${VNC_A11Y_CONNECTED})"
-    start_vnc_server
-
-    # 8) Wait for VNC to finish its multi-step permission flow
-    sleep 5
-
-    # 10) Verify VNC is actually listening on phone
-    verify_vnc_listening
-
-    # 11) Set up port forwarding: phone:5900 → container:0.0.0.0:5900
-    setup_vnc_forwarding
-}
-
-vnc_download_apk() {
-    mkdir -p "$(dirname "${VNC_APK_CACHE}")"
-    echo "VNC: Downloading latest release from GitHub..."
-    /opt/venv/bin/python3 -c "
-import urllib.request, json, sys
-try:
-    data = json.loads(urllib.request.urlopen(
-        'https://api.github.com/repos/bk138/droidVNC-NG/releases/latest',
-        timeout=30).read())
-    apks = [a for a in data['assets'] if a['name'].endswith('.apk')]
-    if not apks:
-        sys.exit('No APK in release assets')
-    urllib.request.urlretrieve(apks[0]['browser_download_url'], '${VNC_APK_CACHE}')
-    print('VNC: Downloaded ' + apks[0]['name'])
-except Exception as e:
-    sys.exit('VNC: Download failed: ' + str(e))
-" 2>&1
-    if [ $? -ne 0 ]; then
-        echo "VNC: APK download failed"
-        rm -f "${VNC_APK_CACHE}"
-        return 1
-    fi
-    return 0
-}
-
-vnc_install_if_needed() {
-    VNC_INSTALLED_VER=$(adb shell "dumpsys package ${VNC_PKG}" 2>/dev/null | grep "versionName" | head -1 | sed 's/.*versionName=//' | tr -d '[:space:]')
-    echo "VNC: Installed version: ${VNC_INSTALLED_VER:-not installed}"
-
-    VNC_NEED_INSTALL=false
-    if [ -z "${VNC_INSTALLED_VER}" ]; then
-        VNC_NEED_INSTALL=true
-    else
-        VNC_MAJOR=$(echo "${VNC_INSTALLED_VER}" | cut -d. -f1)
-        VNC_MINOR=$(echo "${VNC_INSTALLED_VER}" | cut -d. -f2)
-        if [ "${VNC_MAJOR}" -lt 2 ] 2>/dev/null || { [ "${VNC_MAJOR}" -eq 2 ] && [ "${VNC_MINOR}" -lt 1 ]; } 2>/dev/null; then
-            echo "VNC: Version ${VNC_INSTALLED_VER} too old — need >= 2.1.0"
-            VNC_NEED_INSTALL=true
-            rm -f "${VNC_APK_CACHE}"
-        fi
-    fi
-
-    if [ "${VNC_NEED_INSTALL}" = "true" ]; then
-        echo "VNC: Installing/updating droidVNC-NG..."
-        if [ ! -f "${VNC_APK_CACHE}" ]; then
-            vnc_download_apk || return 1
-        fi
-        if [ -n "${VNC_INSTALLED_VER}" ]; then
-            echo "VNC: Removing old version..."
-            adb shell "pm uninstall ${VNC_PKG}" 2>/dev/null || true
-            sleep 2
-        fi
-        adb install "${VNC_APK_CACHE}" 2>&1
-        if [ $? -ne 0 ]; then
-            echo "VNC: Install failed"
-            rm -f "${VNC_APK_CACHE}"
-            return 1
-        fi
-        VNC_INSTALLED_VER=$(adb shell "dumpsys package ${VNC_PKG}" 2>/dev/null | grep "versionName" | head -1 | sed 's/.*versionName=//' | tr -d '[:space:]')
-        echo "VNC: Installed version: ${VNC_INSTALLED_VER}"
-    else
-        echo "VNC: Stopping app for clean restart..."
-        adb shell "am force-stop ${VNC_PKG}" 2>/dev/null
-        sleep 1
-    fi
-}
-
-vnc_check_a11y_connected() {
-    # Returns 0 if InputService is connected, 1 otherwise
-    A11Y_DUMP=$(adb shell "dumpsys accessibility" 2>/dev/null)
-    A11Y_VNC=$(echo "${A11Y_DUMP}" | grep -A15 "droidvnc_ng")
-    if echo "${A11Y_VNC}" | grep -qi "mIsConnected=true"; then
-        echo "VNC: InputService connected (mIsConnected=true)!"
-        return 0
-    fi
-    if echo "${A11Y_VNC}" | grep -qi "Bound services:.*droidvnc"; then
-        A11Y_CRASHED=$(echo "${A11Y_VNC}" | grep -i "Crashed services:" | head -1)
-        if ! echo "${A11Y_CRASHED}" | grep -qi "droidvnc"; then
-            echo "VNC: InputService connected (in Bound services)!"
-            return 0
-        fi
-    fi
-    if echo "${A11Y_VNC}" | grep -qi "mIsSystemBoundAsClient=true"; then
-        echo "VNC: InputService connected (mIsSystemBoundAsClient=true)!"
-        return 0
-    fi
-    return 1
-}
-
-vnc_wait_a11y_bind() {
-    # Wait up to $1 seconds for a11y to bind (default 30)
-    local MAX_WAIT="${1:-30}"
-    local INTERVAL=3
-    local ATTEMPTS=$((MAX_WAIT / INTERVAL))
-    for i in $(seq 1 ${ATTEMPTS}); do
-        if vnc_check_a11y_connected; then
-            VNC_A11Y_CONNECTED=true
-            return 0
-        fi
-        echo "VNC: Waiting for bind... (${i}/${ATTEMPTS})"
-        sleep ${INTERVAL}
-    done
-    return 1
-}
-
-vnc_setup_accessibility() {
-    echo "VNC: Setting up accessibility input service (best-effort)..."
-    echo "VNC: NOTE: Input will work via ADB proxy even if a11y binding fails"
-
-    # Enable a11y via settings (works on some devices)
-    adb shell settings put secure enabled_accessibility_services "${VNC_PKG}/.InputService" 2>/dev/null
-    adb shell settings put secure accessibility_enabled 1 2>/dev/null
-    sleep 3
-
-    # Quick check — if it binds, great; if not, the proxy handles input
-    if vnc_wait_a11y_bind 10; then
-        echo "VNC: InputService bound — native input active"
-        return 0
-    fi
-
-    echo "VNC: InputService did not bind — VNC input proxy will handle input via ADB"
-}
-
-vnc_grant_permissions() {
-    echo "VNC: Granting permissions..."
-    adb shell "su -c 'pm grant ${VNC_PKG} android.permission.WRITE_EXTERNAL_STORAGE'" 2>/dev/null || true
-    adb shell "su -c 'pm grant ${VNC_PKG} android.permission.READ_EXTERNAL_STORAGE'" 2>/dev/null || true
-    adb shell "su -c 'appops set ${VNC_PKG} MANAGE_EXTERNAL_STORAGE allow'" 2>/dev/null || true
-    adb shell "su -c 'appops set ${VNC_PKG} android:legacy_storage allow'" 2>/dev/null || true
-    adb shell "su -c 'appops set ${VNC_PKG} PROJECT_MEDIA allow'" 2>/dev/null
-    adb shell "su -c 'pm grant ${VNC_PKG} android.permission.FOREGROUND_SERVICE'" 2>/dev/null || true
-    adb shell "su -c 'pm grant ${VNC_PKG} android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION'" 2>/dev/null || true
-    adb shell "su -c 'pm grant ${VNC_PKG} android.permission.SYSTEM_ALERT_WINDOW'" 2>/dev/null || true
-    adb shell "su -c 'appops set ${VNC_PKG} SYSTEM_ALERT_WINDOW allow'" 2>/dev/null || true
-}
-
-vnc_deploy_config() {
-    echo "VNC: Writing config via SharedPreferences..."
-    VNC_APP_UID=$(adb shell "su -c 'stat -c %u /data/data/${VNC_PKG}'" 2>/dev/null || echo "")
-    echo "VNC: App UID=${VNC_APP_UID}"
-
-    VNC_PREFS_DIR="/data/data/${VNC_PKG}/shared_prefs"
-    adb shell "su -c 'mkdir -p ${VNC_PREFS_DIR}'" 2>/dev/null
-    VNC_PASS_PREF=""
-    if [ -n "${VNC_PASSWORD}" ]; then
-        VNC_PASS_PREF="    <string name=\"settings_password\">${VNC_PASSWORD}</string>"
-    fi
-    cat > /tmp/vnc_prefs.xml << PREFSEOF
-<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<map>
-    <int name="settings_port" value="5900" />
-    <string name="settings_access_key">${VNC_ACCESS_KEY}</string>
-    <boolean name="settings_start_on_boot" value="false" />
-    <int name="settings_start_on_boot_delay" value="5" />
-    <boolean name="settings_view_only" value="false" />
-    <boolean name="settings_file_transfer" value="false" />
-    <float name="settings_scaling" value="0.5" />
-    <boolean name="write_storage_permission_asked_before" value="true" />
-${VNC_PASS_PREF}
-</map>
-PREFSEOF
-    adb push /tmp/vnc_prefs.xml /data/local/tmp/vnc_prefs.xml 2>/dev/null
-    adb shell "su -c 'cp /data/local/tmp/vnc_prefs.xml ${VNC_PREFS_DIR}/${VNC_PKG}_preferences.xml'" 2>/dev/null
-    if [ -n "${VNC_APP_UID}" ]; then
-        adb shell "su -c 'chown ${VNC_APP_UID}:${VNC_APP_UID} ${VNC_PREFS_DIR}/${VNC_PKG}_preferences.xml'" 2>/dev/null
-        adb shell "su -c 'chmod 660 ${VNC_PREFS_DIR}/${VNC_PKG}_preferences.xml'" 2>/dev/null
-    fi
-    echo "VNC: SharedPreferences written"
-
-    # Place defaults.json in EXTERNAL files dir — Defaults.kt reads from
-    # context.getExternalFilesDir(null) = /storage/emulated/0/Android/data/<pkg>/files/
-    VNC_DEFAULTS="/tmp/vnc_defaults.json"
-    VNC_EXT_DIR="/storage/emulated/0/Android/data/${VNC_PKG}/files"
-    VNC_PASS_JSON=""
-    if [ -n "${VNC_PASSWORD}" ]; then
-        VNC_PASS_JSON="\"password\": \"${VNC_PASSWORD}\","
-    fi
-    cat > "${VNC_DEFAULTS}" << VNCEOF
-{
-    "port": 5900,
-    ${VNC_PASS_JSON}
-    "accessKey": "${VNC_ACCESS_KEY}",
-    "startOnBoot": false,
-    "startOnBootDelay": 5,
-    "viewOnly": false,
-    "fileTransfer": false,
-    "scaling": 0.5
-}
-VNCEOF
-    adb push "${VNC_DEFAULTS}" /data/local/tmp/vnc_defaults.json 2>/dev/null
-    # External files dir (where the app reads from)
-    adb shell "su -c 'mkdir -p ${VNC_EXT_DIR}'" 2>/dev/null
-    adb shell "su -c 'cp /data/local/tmp/vnc_defaults.json ${VNC_EXT_DIR}/defaults.json'" 2>/dev/null
-    if [ -n "${VNC_APP_UID}" ]; then
-        adb shell "su -c 'chown -R ${VNC_APP_UID}:${VNC_APP_UID} /storage/emulated/0/Android/data/${VNC_PKG}'" 2>/dev/null
-    fi
-    # Also place in internal files dir as a fallback
-    adb shell "su -c 'mkdir -p /data/data/${VNC_PKG}/files'" 2>/dev/null
-    adb shell "su -c 'cp /data/local/tmp/vnc_defaults.json /data/data/${VNC_PKG}/files/defaults.json'" 2>/dev/null
-    if [ -n "${VNC_APP_UID}" ]; then
-        adb shell "su -c 'chown ${VNC_APP_UID}:${VNC_APP_UID} /data/data/${VNC_PKG}/files/defaults.json'" 2>/dev/null
-    fi
-    rm -f "${VNC_DEFAULTS}" /tmp/vnc_prefs.xml
-}
-
-start_vnc_server() {
-    echo "VNC: Starting server..."
-
-    # Keep screen on while plugged in (phone is always on USB)
-    adb shell "svc power stayon usb" 2>/dev/null || true
-    wake_screen
-
-    # Force stop first to ensure clean state
-    adb shell "am force-stop ${VNC_PKG}" 2>/dev/null
-    sleep 2
-
-    # Debug: verify access key in SharedPreferences matches what we'll send
-    PREFS_KEY=$(adb shell "su -c 'cat /data/data/${VNC_PKG}/shared_prefs/${VNC_PKG}_preferences.xml'" 2>/dev/null | grep -o 'name="settings_access_key">[^<]*' | sed 's/.*>//')
-    DEFAULTS_KEY=$(adb shell "su -c 'cat /data/data/${VNC_PKG}/shared_prefs/${VNC_PKG}_preferences.xml'" 2>/dev/null | grep -o 'name="defaults_access_key">[^<]*' | sed 's/.*>//')
-    echo "VNC: Access key in intent: '${VNC_ACCESS_KEY}'"
-    echo "VNC: settings_access_key in prefs: '${PREFS_KEY}'"
-    echo "VNC: defaults_access_key in prefs: '${DEFAULTS_KEY}'"
-
-    # Clear logcat for clean capture
-    adb shell "logcat -c" 2>/dev/null || true
-
-    # Launch main activity so the app initializes
-    echo "VNC: Launching main activity..."
-    adb shell "am start -n ${VNC_PKG}/.MainActivity" 2>&1
-    sleep 3
-
-    # Start the foreground service with flags that make the permission flow
-    # auto-complete without any dialogs:
-    #   EXTRA_VIEW_ONLY=true       → inputRequested=false (skips InputRequestActivity)
-    #   settings_start_on_boot=false (in prefs) → startOnBootRequested=false
-    #   settings_file_transfer=false (in prefs) → WriteStorageRequestActivity skips
-    #   EXTRA_FALLBACK_SCREEN_CAPTURE=true → vncStartServer() runs without MediaProjection
-    # Flow: ACTION_START → auto-postResult(a11y) → auto-postResult(storage) → vncStartServer()
-    VNC_START_CMD="am start-foreground-service"
-    VNC_START_CMD="${VNC_START_CMD} -n ${VNC_PKG}/.MainService"
-    VNC_START_CMD="${VNC_START_CMD} -a ${VNC_PKG}.ACTION_START"
-    VNC_START_CMD="${VNC_START_CMD} --es ${VNC_PKG}.EXTRA_ACCESS_KEY ${VNC_ACCESS_KEY}"
-    VNC_START_CMD="${VNC_START_CMD} --ei ${VNC_PKG}.EXTRA_PORT 5900"
-    VNC_START_CMD="${VNC_START_CMD} --ef ${VNC_PKG}.EXTRA_SCALING 0.5"
-    VNC_START_CMD="${VNC_START_CMD} --ez ${VNC_PKG}.EXTRA_VIEW_ONLY true"
-    VNC_START_CMD="${VNC_START_CMD} --ez ${VNC_PKG}.EXTRA_FALLBACK_SCREEN_CAPTURE true"
-    if [ -n "${VNC_PASSWORD}" ]; then
-        VNC_START_CMD="${VNC_START_CMD} --es ${VNC_PKG}.EXTRA_PASSWORD ${VNC_PASSWORD}"
-    fi
-    echo "VNC: Sending ACTION_START (auto-skip dialogs + fallback capture)..."
-    adb shell "${VNC_START_CMD}" 2>&1
-    sleep 5
-
-    # Wait for VNC server to start (port 5900) — should be fast since no dialogs
-    VNC_CHECK=""
-    for wait_round in 1 2 3 4 5 6; do
-        VNC_CHECK=$(adb shell "su -c 'ss -tlnp'" 2>/dev/null | grep ":5900 " || echo "")
-        if [ -n "${VNC_CHECK}" ]; then
-            echo "VNC: Port 5900 open — server started in fallback mode!"
-            break
-        fi
-        echo "VNC: Port 5900 not yet open — waiting (${wait_round}/6)..."
-        # Capture logcat for diagnostics on last round
-        if [ "${wait_round}" -eq 6 ]; then
-            echo "VNC: --- diagnostic logcat ---"
-            adb shell "logcat -d -t 50" 2>&1 | grep -i "MainService\|InputRequest\|WriteStorage\|Access key\|vncStart\|stopSelf\|onStartCommand\|Defaults\|fallback" | tail -20
-            echo "VNC: --- end diagnostic ---"
-        fi
-        sleep 3
-    done
-
-    if [ -z "${VNC_CHECK}" ]; then
-        echo "VNC: Port 5900 not open after auto-skip flow"
-        echo "VNC: Foreground activity:"
-        adb shell "dumpsys activity activities" 2>/dev/null | grep "mResumedActivity" | head -1
-        return 1
-    fi
-
-    # Upgrade to MediaProjection for real screen capture (fallback is blank/low-quality)
-    echo "VNC: Upgrading to MediaProjection capture..."
-    wake_screen
-    sleep 1
-    # omit_fallback_screen_capture_dialog=true skips droidVNC's own "upgrade?" dialog
-    # and goes directly to the system MediaProjection consent dialog
-    adb shell "am start -n ${VNC_PKG}/.MediaProjectionRequestActivity \
-        --ez upgrading_from_no_or_fallback_screen_capture true \
-        --ez omit_fallback_screen_capture_dialog true" 2>/dev/null
-    sleep 3
-    accept_media_projection
-    echo "VNC: VNC setup complete"
-}
-
-vnc_click_dialog_button() {
-    # Click a dialog button by searching for text in uiautomator dump.
-    # Args: button texts to search for (tries each in order).
-    # Falls back to coordinate-based tapping if uiautomator fails.
-    sleep 2
-    DUMP=$(adb shell "uiautomator dump /dev/tty" 2>/dev/null || echo "")
-
-    if [ ${#DUMP} -gt 100 ]; then
-        echo "VNC: UI dump: ${#DUMP} chars"
-        for BTN_TEXT in "$@"; do
-            BOUNDS=$(echo "${DUMP}" | grep -oi "text=\"${BTN_TEXT}\"[^/]*bounds=\"\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]\"" | head -1 | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"')
-            if [ -n "${BOUNDS}" ]; then
-                X1=$(echo "${BOUNDS}" | sed 's/bounds="\[\([0-9]*\),.*/\1/')
-                Y1=$(echo "${BOUNDS}" | sed 's/bounds="\[[0-9]*,\([0-9]*\)\].*/\1/')
-                X2=$(echo "${BOUNDS}" | sed 's/.*\]\[\([0-9]*\),.*/\1/')
-                Y2=$(echo "${BOUNDS}" | sed 's/.*\]\[[0-9]*,\([0-9]*\)\].*/\1/')
-                CX=$(( (X1 + X2) / 2 ))
-                CY=$(( (Y1 + Y2) / 2 ))
-                echo "VNC: Found '${BTN_TEXT}' at ${CX},${CY} — tapping..."
-                adb shell "input tap ${CX} ${CY}" 2>/dev/null
-                return 0
-            fi
-        done
-        echo "VNC: Button not found by text in UI dump"
-        # Log first 500 chars of dump for debugging
-        echo "VNC: UI dump excerpt: $(echo "${DUMP}" | head -c 500)"
-    else
-        echo "VNC: UI dump too short (${#DUMP} chars)"
-    fi
-
-    # Fallback: on Moto G Pure (720x1600) with Material AlertDialog,
-    # the "No" button (negative/left) is roughly at these coordinates.
-    # Dialog buttons are right-aligned; negative is left of positive.
-    echo "VNC: Trying coordinate fallback for negative button..."
-    adb shell "input tap 364 874" 2>/dev/null
-    return 1
-}
-
-accept_media_projection() {
-    # On Android 10+, MediaProjection shows a system consent dialog.
-    # CRITICAL: Never send keypresses to droidVNC's normal UI (MainActivity,
-    # WebViewActivity) — that navigates the app and can STOP the VNC server.
-    # Only interact when we positively identify the system consent dialog.
-    echo "VNC: Checking for MediaProjection consent dialog..."
-
-    # Ensure screen is on and unlocked
-    wake_screen
-    sleep 2
-
-    for attempt in 1 2 3 4 5; do
-        RESUMED=$(adb shell "dumpsys activity activities" 2>/dev/null | grep "mResumedActivity" | head -1)
-        echo "VNC: Attempt ${attempt} — resumed: ${RESUMED}"
-
-        # --- SAFE: droidVNC's normal UI (MainActivity, WebViewActivity, etc.) ---
-        # Do NOT send any keypresses — this would navigate the UI and kill VNC
-        if echo "${RESUMED}" | grep -qi "droidvnc" && ! echo "${RESUMED}" | grep -q "MediaProjectionRequestActivity"; then
-            echo "VNC: droidVNC normal UI — not interfering"
-            sleep 2
-            continue
-        fi
-
-        # --- WAIT: droidVNC's MediaProjectionRequestActivity ---
-        # With omit_fallback_screen_capture_dialog=true, this auto-launches
-        # the system consent dialog. Just wait for it to appear.
-        if echo "${RESUMED}" | grep -q "MediaProjectionRequestActivity"; then
-            echo "VNC: MediaProjectionRequestActivity — waiting for system consent..."
-            sleep 3
-            continue
-        fi
-
-        # --- ACCEPT: System consent dialog ---
-        # On Android 11 (Moto G Pure), the system MediaProjection consent dialog
-        # comes from com.android.systemui (MediaProjectionPermissionActivity)
-        if echo "${RESUMED}" | grep -qi "systemui\|PermissionActivity\|GrantPermission\|chooser"; then
-            echo "VNC: System consent dialog detected — accepting..."
-            # Try coordinate tap first: "Start now" button on Moto G Pure 720x1600
-            adb shell "input tap 540 880" 2>/dev/null
-            sleep 2
-            # Verify
-            RESUMED2=$(adb shell "dumpsys activity activities" 2>/dev/null | grep "mResumedActivity" | head -1)
-            if ! echo "${RESUMED2}" | grep -qi "systemui\|PermissionActivity\|GrantPermission"; then
-                echo "VNC: Consent dialog dismissed successfully"
-                return 0
-            fi
-            # Tap didn't work — try keyboard (Tab to "Start now", Enter)
-            adb shell "input keyevent KEYCODE_TAB" 2>/dev/null
-            sleep 0.3
-            adb shell "input keyevent KEYCODE_ENTER" 2>/dev/null
-            sleep 2
-            echo "VNC: Sent keyboard accept"
-            return 0
-        fi
-
-        # --- FALLBACK: Unknown activity — try uiautomator to find consent button ---
-        # Only if we don't recognize the foreground activity
-        DUMP=$(adb shell "uiautomator dump /dev/tty" 2>/dev/null || echo "")
-        if [ ${#DUMP} -gt 100 ]; then
-            if echo "${DUMP}" | grep -qi "start now\|Start recording\|start capturing\|screen capture"; then
-                echo "VNC: Found consent text in UI dump — tapping..."
-                BOUNDS=""
-                for BTN_TEXT in "Start now" "START NOW" "Start" "OK"; do
-                    BOUNDS=$(echo "${DUMP}" | grep -oi "text=\"${BTN_TEXT}\"[^/]*bounds=\"\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]\"" | head -1 | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"')
-                    [ -n "${BOUNDS}" ] && break
-                done
-                if [ -n "${BOUNDS}" ]; then
-                    X1=$(echo "${BOUNDS}" | sed 's/bounds="\[\([0-9]*\),.*/\1/')
-                    Y1=$(echo "${BOUNDS}" | sed 's/bounds="\[[0-9]*,\([0-9]*\)\].*/\1/')
-                    X2=$(echo "${BOUNDS}" | sed 's/.*\]\[\([0-9]*\),.*/\1/')
-                    Y2=$(echo "${BOUNDS}" | sed 's/.*\]\[[0-9]*,\([0-9]*\)\].*/\1/')
-                    CX=$(( (X1 + X2) / 2 ))
-                    CY=$(( (Y1 + Y2) / 2 ))
-                    adb shell "input tap ${CX} ${CY}" 2>/dev/null
-                    echo "VNC: Tapped '${BTN_TEXT}' at ${CX},${CY}"
-                    sleep 2
-                    return 0
-                fi
-            fi
-        fi
-
-        sleep 2
-    done
-    echo "VNC: No MediaProjection consent dialog detected after 5 attempts"
-    echo "VNC: Server will continue in fallback capture mode"
-}
-
-verify_vnc_listening() {
-    echo "VNC: Verifying server is listening on phone..."
-    sleep 5
-    # Check if port 5900 is open on the phone
-    LISTENING=$(adb shell "su -c 'ss -tlnp'" 2>/dev/null | grep 5900 || \
-                adb shell "su -c 'netstat -tlnp'" 2>/dev/null | grep 5900 || echo "")
-    if [ -n "${LISTENING}" ]; then
-        echo "VNC: ✓ Confirmed — phone listening on port 5900"
-        echo "VNC: ${LISTENING}"
-        return 0
-    fi
-
-    echo "VNC: ✗ Port 5900 NOT open on phone!"
-
-    # Full diagnostic dump
-    echo "VNC: ═══ DIAGNOSTICS ═══"
-    VNC_PID=$(adb shell pidof "${VNC_PKG}" 2>/dev/null || echo "")
-    if [ -n "${VNC_PID}" ]; then
-        echo "VNC: App running as PID ${VNC_PID}"
-    else
-        echo "VNC: App NOT running (crashed?)"
-    fi
-    echo "VNC: --- VNC-related logcat (all PIDs) ---"
-    adb shell "logcat -d -t 200" 2>&1 | grep -i "MainService\|Access key\|vncStart\|stopSelf\|ACTION_START\|action_handle\|onStartCommand.*start\|Defaults" | tail -30
-    echo "VNC: --- Service state ---"
-    adb shell "dumpsys activity services ${VNC_PKG}" 2>/dev/null | head -20
-    echo "VNC: --- All listening ports ---"
-    adb shell "su -c 'ss -tlnp'" 2>/dev/null | head -15
-    echo "VNC: ═══ END DIAGNOSTICS ═══"
-
-    # Retry: re-grant and restart
-    echo "VNC: Retrying..."
-    adb shell "su -c 'appops set ${VNC_PKG} PROJECT_MEDIA allow'" 2>/dev/null
-    adb shell "am force-stop ${VNC_PKG}" 2>/dev/null || true
-    sleep 2
-    start_vnc_server
-    sleep 5
-
-    LISTENING2=$(adb shell "su -c 'ss -tlnp'" 2>/dev/null | grep 5900 || echo "")
-    if [ -n "${LISTENING2}" ]; then
-        echo "VNC: ✓ Confirmed after retry — phone listening on port 5900"
-    else
-        echo "VNC: ✗ Still not listening after retry"
-        VNC_PID2=$(adb shell pidof "${VNC_PKG}" 2>/dev/null || echo "")
-        if [ -n "${VNC_PID2}" ]; then
-            echo "VNC: Post-retry logcat (PID ${VNC_PID2}):"
-            adb shell "logcat -d -t 30 --pid=${VNC_PID2}" 2>&1 | tail -30
-        fi
-    fi
-}
-
-setup_vnc_forwarding() {
-    # ADB forward binds to localhost only; socat bridges to 0.0.0.0
-    echo "VNC: Setting up port forwarding..."
-    adb forward tcp:15900 tcp:5900 2>/dev/null
-
-    # Kill any existing VNC proxy or socat for VNC
-    pkill -f "socat.*TCP-LISTEN:5900" 2>/dev/null || true
-    pkill -f "vnc_input_proxy" 2>/dev/null || true
-    sleep 1
-
-    # Get phone screen resolution for coordinate scaling
-    VNC_SCREEN_RES=$(adb shell "wm size" 2>/dev/null | grep "Physical" | sed 's/Physical size: //' || echo "720x1600")
-    VNC_SCR_W=$(echo "${VNC_SCREEN_RES}" | cut -dx -f1)
-    VNC_SCR_H=$(echo "${VNC_SCREEN_RES}" | cut -dx -f2)
-    echo "VNC: Phone screen resolution: ${VNC_SCR_W}x${VNC_SCR_H}"
-
-    # VNC Input Proxy: intercepts mouse/keyboard from VNC client and injects via ADB.
-    # This bypasses the broken InputService/AccessibilityService entirely.
-    # external:5900 → [proxy] → localhost:15900 (ADB forward) → phone:5900
-    # Screen dimensions are passed so the proxy can scale VNC coords to ADB coords.
-    VNC_PROXY_PORT=5900 VNC_BACKEND_PORT=15900 \
-        VNC_SCREEN_WIDTH="${VNC_SCR_W}" VNC_SCREEN_HEIGHT="${VNC_SCR_H}" \
-        python3 /opt/vnc_input_proxy.py &
-    echo "VNC: Input proxy active — connect to port 5900 (input via ADB injection)"
-}
-
-ensure_vnc() {
-    if [ "${VNC_ENABLED}" != "true" ]; then
-        return 0
-    fi
-
-    # Check if VNC input proxy is still running
-    if ! pgrep -f "vnc_input_proxy" > /dev/null 2>&1; then
-        echo "VNC: input proxy died — restarting forwarding..."
-        setup_vnc_forwarding
-    fi
-
-    # Check if VNC service is running on phone
-    if ! adb shell "dumpsys activity services ${VNC_PKG}" 2>/dev/null | grep -q "ServiceRecord"; then
-        echo "VNC: Service not running — restarting..."
-        start_vnc_server
-        sleep 2
-        # Re-establish ADB forward (may have been lost)
-        adb forward tcp:15900 tcp:5900 2>/dev/null
-    fi
-}
-
 wake_screen() {
     # Wake screen and dismiss lock screen (no PIN assumed)
     SCREEN_STATE=$(adb shell "dumpsys power | grep 'Display Power'" 2>/dev/null || echo "unknown")
@@ -706,10 +132,14 @@ wake_screen() {
     fi
 }
 
-# ── Fastboot auto-flash ──
-# If phone is in fastboot mode and a patched boot image exists in /share/,
-# flash it automatically and reboot to Android before proceeding.
-check_fastboot_flash() {
+# ── Phone in fastboot mode ──
+# The add-on flashes nothing by itself.  (Up to v1.61.14 a phone found in
+# fastboot mode at a start got a boot image flashed: one put into /share,
+# or else a stock one of a single phone model that was downloaded for it.
+# That was left over from recovering that one phone.)  All that is left
+# is to say so, because the relay cannot work until the phone has been
+# booted into Android.
+report_fastboot_device() {
     if ! command -v fastboot >/dev/null 2>&1; then
         return 0
     fi
@@ -720,68 +150,12 @@ check_fastboot_flash() {
     fi
 
     echo "======================================"
-    echo "  FASTBOOT DEVICE DETECTED"
+    echo "  PHONE IS IN FASTBOOT MODE"
     echo "======================================"
     echo "Fastboot: $(fastboot devices 2>/dev/null)"
-
-    BOOT_IMG="/data/new-boot.img"
-    if [ ! -f "${BOOT_IMG}" ]; then
-        BOOT_IMG="/share/new-boot.img"
-    fi
-    if [ ! -f "${BOOT_IMG}" ]; then
-        echo "Fastboot: No boot image found — downloading stock boot.img from Motorola firmware..."
-        echo "Fastboot: Switching to slot a first..."
-        fastboot set_active a 2>&1 || true
-        /opt/venv/bin/python3 -c "
-import urllib.request, struct, zlib, sys
-URL='https://mirrors.lolinet.com/firmware/lenomola/2024/lamu/official/RETEU/fastboot_lamu_g_user_15_VVTA35.51-137_7eabca_release-keys.zip'
-# boot.img: offset 17577023, compressed 14550207 bytes, DEFLATE
-DATA_OFF=17577023; COMP_SZ=14550207
-print('Downloading stock boot.img (14.5 MB compressed)...',flush=True)
-req=urllib.request.Request(URL)
-req.add_header('Range',f'bytes={DATA_OFF}-{DATA_OFF+COMP_SZ-1}')
-resp=urllib.request.urlopen(req,timeout=120)
-data=resp.read()
-print(f'Downloaded {len(data)} bytes, decompressing...',flush=True)
-img=zlib.decompress(data,-15)
-print(f'Decompressed: {len(img)} bytes',flush=True)
-with open('/data/stock_boot.img','wb') as f: f.write(img)
-print('Saved /data/stock_boot.img',flush=True)
-" 2>&1
-        DL_RC=$?
-        if [ ${DL_RC} -eq 0 ] && [ -f "/data/stock_boot.img" ]; then
-            BOOT_IMG="/data/stock_boot.img"
-            echo "Fastboot: Stock boot.img downloaded successfully"
-        else
-            echo "Fastboot: Download failed (rc=${DL_RC}) — rebooting phone"
-            fastboot reboot 2>&1 || true
-            sleep 20
-            return 0
-        fi
-    fi
-
-    IMG_SIZE=$(stat -c%s "${BOOT_IMG}" 2>/dev/null || echo 0)
-    echo "Fastboot: Found ${BOOT_IMG} (${IMG_SIZE} bytes)"
-    echo "Fastboot: Flashing to boot_a..."
-    fastboot flash boot_a "${BOOT_IMG}" 2>&1
-    FLASH_RC=$?
-
-    if [ ${FLASH_RC} -eq 0 ]; then
-        echo "Fastboot: Flash SUCCESSFUL"
-        mv "${BOOT_IMG}" "${BOOT_IMG}.flashed" 2>/dev/null || true
-        rm -f /data/new-boot.img /share/new-boot.img 2>/dev/null || true
-        fastboot set_active a 2>&1 || true
-        rm -f /data/new-boot.img /share/new-boot.img 2>/dev/null || true
-        echo "Fastboot: Rebooting to Android..."
-        fastboot reboot 2>&1 || true
-        sleep 20
-        echo "Fastboot: Reboot issued — ADB should appear shortly"
-    else
-        echo "Fastboot: Flash FAILED (rc=${FLASH_RC})"
-        echo "Fastboot: Rebooting phone anyway..."
-        fastboot reboot 2>&1 || true
-        sleep 20
-    fi
+    echo "Fastboot: the add-on flashes and changes nothing by itself."
+    echo "Fastboot: boot the phone into Android (\"fastboot reboot\", or its power button)."
+    echo "Fastboot: vw/cmd/fastboot_cmd runs a fastboot command by hand, e.g. {\"args\": \"reboot\"}."
 }
 
 # ── Synchronous PIF install (runs BEFORE frida-server) ──
@@ -864,8 +238,8 @@ ensure_pif_installed() {
 }
 
 ensure_phone_ready() {
-    # Check for fastboot-mode phone BEFORE starting ADB
-    check_fastboot_flash
+    # A phone in fastboot mode is only reported (see above)
+    report_fastboot_device
 
     # Reset ADB server to re-detect USB devices after container restart
     echo "Resetting ADB server..."
@@ -990,7 +364,6 @@ ensure_phone_ready() {
     adb shell "settings put secure autofill_service none" 2>/dev/null || true
     adb shell "settings put secure credential_service none" 2>/dev/null || true
 
-    # VNC setup removed — replaced by web remote viewer on :8099
     echo "Phone ready — web remote viewer available via ingress"
 }
 

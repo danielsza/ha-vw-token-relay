@@ -1,5 +1,5 @@
 name: "VW Token Relay"
-version: "1.61.14"
+version: "1.61.15"
 slug: "vw-token-relay"
 description: "Captures VW app OAuth tokens via Frida over USB and relays them via MQTT for CarConnectivity Play Integrity bypass."
 panel_icon: "mdi:cellphone-link"
@@ -14,10 +14,6 @@ full_access: true
 host_network: true
 ingress: true
 ingress_port: 8099
-ports:
-  "5900/tcp": 5900
-ports_description:
-  "5900/tcp": "VNC Server (droidVNC-NG on phone)"
 options:
   mqtt_host: "core-mosquitto"
   mqtt_port: 1883
@@ -32,8 +28,9 @@ options:
   google_email: ""
   google_password: ""
   log_level: "info"
-  vnc_enabled: true
-  vnc_password: ""
+  app_restart_days: "sun"
+  app_restart_time: "03:00"
+  app_restart_on_low_memory: true
 schema:
   mqtt_host: str
   mqtt_port: int
@@ -48,5 +45,6 @@ schema:
   google_email: str?
   google_password: password?
   log_level: list(info|debug|warning|error)
-  vnc_enabled: bool
-  vnc_password: str?
+  app_restart_days: 'match((?i)^\s*(off|none|never|daily|(mon(day)?|tue(s(day)?)?|wed(nesday)?|thu(r(s(day)?)?)?|fri(day)?|sat(urday)?|sun(day)?)([\s,;]+(mon(day)?|tue(s(day)?)?|wed(nesday)?|thu(r(s(day)?)?)?|fri(day)?|sat(urday)?|sun(day)?))*)?\s*$)?'
+  app_restart_time: 'match(^\s*([01]?\d|2[0-3]):[0-5]\d\s*$)?'
+  app_restart_on_low_memory: bool?

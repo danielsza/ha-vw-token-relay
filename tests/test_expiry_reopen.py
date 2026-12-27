@@ -19,12 +19,13 @@ def _load(name, ns):
 
 
 def _relay(expires_in, pending_login=False, front=VW + "/.MainActivity",
-           cars=(), on_screen=None, swap_in=None):
+           cars=(), on_screen=None, swap_in=None, restart_in=None):
     """A relay whose global token expires in `expires_in` seconds and that
     holds one vehicle token per entry of `cars` (seconds until its expiry).
     `on_screen` is the number of the car the app is showing (None: not seen
     yet), `swap_in` the seconds until the vehicle swap is due (None: no
-    swap to wait for)."""
+    swap to wait for), `restart_in` the seconds until the next planned
+    restart of the app (None: none planned)."""
     def at(seconds):
         return None if seconds is None else datetime.now() + timedelta(seconds=seconds)
 
@@ -48,6 +49,7 @@ def _relay(expires_in, pending_login=False, front=VW + "/.MainActivity",
         _get_foreground_activity=lambda: front,
         _navigate_to_vehicle=mock.Mock(),
         _tokens_are_fresh=lambda: True,
+        _seconds_to_planned_restart=lambda: restart_in,
     )
     ns = {"datetime": datetime, "timedelta": timedelta}
     for name in ("_car_on_screen", "_expected_token_expiries",
@@ -152,6 +154,13 @@ class WaitTests(unittest.TestCase):
             self._wait(40, cars=(300, -900), swap_in=100), 45, delta=1)
         self.assertAlmostEqual(
             self._wait(100, cars=(300, -900), swap_in=40), 41, delta=1)
+
+    def test_a_cycle_lands_on_a_planned_restart_of_the_app(self):
+        self.assertAlmostEqual(self._wait(1000, restart_in=60), 61, delta=1)
+        self.assertAlmostEqual(self._wait(1000, restart_in=239), 240, delta=1)
+        self.assertEqual(self._wait(1000, restart_in=600), 180)
+        self.assertAlmostEqual(self._wait(40, restart_in=100), 45, delta=1)
+        self.assertAlmostEqual(self._wait(100, restart_in=40), 41, delta=1)
 
     def test_no_swap_to_wait_for(self):
         relay = _relay(1000, cars=(900, -900), swap_in=30)

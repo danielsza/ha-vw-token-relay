@@ -14,7 +14,7 @@ Architecture:
   Phone (VW app + Frida) --USB--> This script --MQTT--> Home Assistant
 
 Requirements (on the machine with USB to phone):
-    pip3 install frida==17.22.2 frida-tools==14.11.0 paho-mqtt
+    pip3 install frida==17.32.2 frida-tools==14.13.2 paho-mqtt
 
 Usage:
     python3 vw_token_relay.py --mqtt-host <HA_IP> [--mqtt-port 1883]
@@ -41,7 +41,7 @@ from urllib.error import HTTPError
 try:
     import frida
 except ImportError:
-    print("Install frida: pip3 install frida==17.22.2 frida-tools==14.11.0")
+    print("Install frida: pip3 install frida==17.32.2 frida-tools==14.13.2")
     sys.exit(1)
 
 try:
@@ -74,6 +74,233 @@ VW_APP_VERSION = os.environ.get("VW_APP_VERSION", "2026.6.12-9207")
 RELAY_VERSION = os.environ.get("RELAY_VERSION") or "unknown"
 # Texts only the myVW vehicle dashboard shows (its tab bar has no labels).
 VW_DASHBOARD_TEXTS = ("Vehicle location", "Driving data", "Vehicle information")
+
+# ── Planned restart of the VW app ────────────────────────────────────
+# The app keeps the screen it was showing alive each time it is closed
+# and opened again, which the relay does every half hour to renew the
+# global token.  Measured on 2026-12-27, 20 hours into one run of the
+# app: one more Activity with its ~100 views after each reopen, none
+# after a vehicle swap, and 439 MB grown to about 550 MB.  Up to
+# v1.61.11 that never added up, because the keepalive restarted the app
+# every half hour anyway.  Now the app runs for days, so the relay
+# restarts it on purpose: at set times (add-on options app_restart_days
+# and app_restart_time), and when the app comes close to running out of
+# memory (app_restart_on_low_memory).
+APP_RESTART_DAYS = os.environ.get("APP_RESTART_DAYS", "sun")
+APP_RESTART_TIME = os.environ.get("APP_RESTART_TIME", "03:00")
+APP_RESTART_ON_LOW_MEMORY = os.environ.get("APP_RESTART_ON_LOW_MEMORY", "true")
+# A planned restart that cannot be done at its time (relay paused, remote
+# start running, phone away) is done as soon as it can be within this
+# many hours and dropped after that, so it never moves into the day.
+PLANNED_RESTART_WINDOW_HOURS = 2
+# An app started this recently is not restarted: not for the plan, where
+# there is nothing to clear yet, and not for memory, where a restart
+# evidently does not help.
+APP_RESTART_MIN_APP_AGE_MIN = 60
+# How often the app's memory is read.
+APP_MEMORY_CHECK_MINUTES = 30
+# Memory is tight when the Java heap the app has in use reaches this
+# share of the most Android lets it have (at 100 it crashes with an
+# OutOfMemoryError)...
+APP_HEAP_RESTART_PCT = 75
+# ...or when the phone has this little of its memory left and the app
+# holds at least that share of it.
+PHONE_MEMORY_LOW_PCT = 10
+APP_SHARE_OF_PHONE_PCT = 15
+# At most one restart for memory in this many hours, so that a phone
+# that is short of memory for another reason does not get the app
+# restarted over and over.
+APP_MEMORY_RESTART_GAP_HOURS = 6
+
+_WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday",
+                  "saturday", "sunday")
+# One adb call: the app's process, its memory as Android counts it, and
+# the phone's memory.  The three parts are separated by "---" lines.
+_APP_MEMORY_COMMAND = (
+    "ps -A -o PID,ETIME,RSS,NAME | grep -F {pkg}; echo ---; "
+    "dumpsys meminfo {pkg} | grep -E 'Dalvik Heap|TOTAL PSS|Activities:'; "
+    "echo ---; grep -E 'MemTotal|MemAvailable' /proc/meminfo"
+)
+_APP_HEAP_LIMIT_COMMAND = (
+    "getprop dalvik.vm.heapsize; getprop dalvik.vm.heapgrowthlimit; "
+    "dumpsys package {pkg} | grep -c LARGE_HEAP"
+)
+
+
+def _parse_restart_days(text):
+    """Days of the week (0 = Monday ... 6 = Sunday) from the
+    app_restart_days option.
+
+    "sun", "mon,thu", "Monday Thursday" or "daily"; "off", "none" or
+    nothing for no planned restart.  Raises ValueError for anything else.
+    """
+    text = (text or "").strip().lower()
+    if text in ("", "off", "none", "never", "no", "false"):
+        return frozenset()
+    if text in ("daily", "everyday", "every day", "all"):
+        return frozenset(range(7))
+    days = set()
+    for word in re.split(r"[,;\s]+", text):
+        if not word:
+            continue
+        found = [day for day, name in enumerate(_WEEKDAY_NAMES)
+                 if len(word) >= 3 and name.startswith(word)]
+        if len(found) != 1:
+            raise ValueError("not a day of the week: %r" % word)
+        days.add(found[0])
+    return frozenset(days)
+
+
+def _parse_restart_time(text):
+    """(hour, minute) from the app_restart_time option: "03:00", "3:00"."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", text or "")
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise ValueError("not a time of day (HH:MM): %r" % (text,))
+    return int(m.group(1)), int(m.group(2))
+
+
+def _restart_slot_at_or_before(now, days, at):
+    """The latest planned restart time that is not after `now`, or None."""
+    for back in range(8):
+        slot = (now - timedelta(days=back)).replace(
+            hour=at[0], minute=at[1], second=0, microsecond=0)
+        if slot <= now and slot.weekday() in days:
+            return slot
+    return None
+
+
+def _restart_slot_after(now, days, at):
+    """The first planned restart time after `now`, or None."""
+    for ahead in range(8):
+        slot = (now + timedelta(days=ahead)).replace(
+            hour=at[0], minute=at[1], second=0, microsecond=0)
+        if slot > now and slot.weekday() in days:
+            return slot
+    return None
+
+
+def _parse_elapsed(text):
+    """Seconds from the ELAPSED column of ps: [[days-]hours:]minutes:seconds."""
+    m = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", (text or "").strip())
+    if not m:
+        return None
+    days, hours, minutes, seconds = (int(g) if g else 0 for g in m.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def _parse_heap_size_mb(text):
+    """Megabytes from a dalvik.vm.heap* property: "512m", "1g", "268435456"."""
+    m = re.fullmatch(r"\s*(\d+)\s*([kmg]?)b?\s*", (text or "").lower())
+    if not m or int(m.group(1)) == 0:
+        return None
+    megabytes = {"": 1 / (1024 * 1024), "k": 1 / 1024, "m": 1, "g": 1024}
+    return int(m.group(1)) * megabytes[m.group(2)]
+
+
+def _parse_heap_limit_mb(output):
+    """The most Java heap Android lets the app use, in MB, from the output
+    of _APP_HEAP_LIMIT_COMMAND, or None.
+
+    That is dalvik.vm.heapsize for an app that asks for a large heap (the
+    VW app does) and dalvik.vm.heapgrowthlimit for any other.  When it
+    cannot be told which applies, the smaller one is taken: a restart
+    that comes early does no harm.
+    """
+    lines = [line.strip() for line in (output or "").splitlines()]
+    lines += [""] * (3 - len(lines))
+    large, normal = _parse_heap_size_mb(lines[0]), _parse_heap_size_mb(lines[1])
+    if lines[2].isdigit():
+        if int(lines[2]) > 0 and large:
+            return large
+        return normal or large
+    known = [size for size in (large, normal) if size]
+    return min(known) if known else None
+
+
+def _parse_app_memory(output, package, now):
+    """The VW app's memory from the output of _APP_MEMORY_COMMAND, in MB.
+
+    None when the app is not running.  Figures that are missing from the
+    output are left out.
+    """
+    parts = [[]]
+    for line in (output or "").splitlines():
+        if line.strip() == "---":
+            parts.append([])
+        else:
+            parts[-1].append(line.strip())
+    parts += [[]] * (3 - len(parts))
+
+    mem = {}
+    for line in parts[0]:
+        cols = line.split()
+        # PID ELAPSED RSS NAME; other processes of the package have a
+        # longer name (com.example.app:service).
+        if len(cols) == 4 and cols[3] == package and cols[0].isdigit():
+            uptime = _parse_elapsed(cols[1])
+            if uptime is not None:
+                mem["pid"] = int(cols[0])
+                mem["uptime_s"] = uptime
+                mem["started_at"] = now - timedelta(seconds=uptime)
+                if cols[2].isdigit():
+                    mem["rss_mb"] = round(int(cols[2]) / 1024, 1)
+                break
+    if "pid" not in mem:
+        return None
+
+    for line in parts[1]:
+        if line.startswith("Dalvik Heap"):
+            # ... Heap Size, Heap Alloc, Heap Free are the last three
+            # columns, whatever comes before them on this Android.
+            numbers = [int(n) for n in line.split()[2:] if n.isdigit()]
+            if len(numbers) >= 3:
+                mem["java_heap_mb"] = round(numbers[-2] / 1024, 1)
+        m = re.search(r"TOTAL PSS:\s*(\d+)", line)
+        if m:
+            mem["pss_mb"] = round(int(m.group(1)) / 1024, 1)
+        m = re.search(r"Activities:\s*(\d+)", line)
+        if m:
+            mem["activities"] = int(m.group(1))
+    for line in parts[2]:
+        m = re.match(r"(MemTotal|MemAvailable):\s*(\d+)\s*kB", line)
+        if m:
+            key = "phone_total_mb" if m.group(1) == "MemTotal" else "phone_available_mb"
+            mem[key] = round(int(m.group(2)) / 1024)
+    return mem
+
+
+def _describe_app_memory(mem):
+    """A reading of the app's memory in one line, for the log."""
+    parts = ["up %.1f h" % (mem["uptime_s"] / 3600)]
+    if mem.get("rss_mb") is not None:
+        parts.append("%d MB" % mem["rss_mb"])
+    heap, limit = mem.get("java_heap_mb"), mem.get("java_heap_limit_mb")
+    if heap is not None and limit:
+        parts.append("Java heap %d of %d MB (%d%%)" % (heap, limit, heap * 100 // limit))
+    elif heap is not None:
+        parts.append("Java heap %d MB" % heap)
+    if mem.get("activities") is not None:
+        parts.append("%d activities" % mem["activities"])
+    if mem.get("phone_available_mb") is not None and mem.get("phone_total_mb"):
+        parts.append("phone has %d of %d MB free"
+                     % (mem["phone_available_mb"], mem["phone_total_mb"]))
+    return ", ".join(parts)
+
+
+def _app_memory_tight(mem):
+    """Why the app should be restarted for memory, in words, or None."""
+    heap, limit = mem.get("java_heap_mb"), mem.get("java_heap_limit_mb")
+    if heap is not None and limit and heap * 100 >= limit * APP_HEAP_RESTART_PCT:
+        return ("its Java heap is at %d%% of its %d MB limit"
+                % (heap * 100 // limit, limit))
+    total, left, held = (mem.get("phone_total_mb"), mem.get("phone_available_mb"),
+                         mem.get("rss_mb"))
+    if (total and left is not None and held is not None
+            and left * 100 <= total * PHONE_MEMORY_LOW_PCT
+            and held * 100 >= total * APP_SHARE_OF_PHONE_PCT):
+        return ("the phone has %d%% of its memory left and the app holds %d MB"
+                % (left * 100 // total, held))
+    return None
 
 # Respect LOG_LEVEL env var from add-on config
 _log_level = os.environ.get("LOG_LEVEL", "info").upper()
@@ -720,15 +947,11 @@ class VWTokenRelay:
         # mirrors whatever headers the app sends (e.g. after an app update).
         self._app_headers = {}   # {header_name: value}
 
-        # Cached pairing data (from Frida traffic capture)
-        self._cached_pairings = {
-            # Atlas pairing captured 2026-08-20 via app pairing flow
-            "90bf07c5-0000-0000-0000-000000000000": {
-                "mobileAppId": "00000000-0000-0000-0000-000000000001",
-                "pairingId": "00000000-0000-0000-0000-000000000000",
-                "pairingKeySeed": "0000000000000000"
-            }
-        }
+        # Pairing data (pairingId, pairingKeySeed, mobileAppId) per vehicle,
+        # taken from the app's own pairing responses while the relay runs.
+        # vw/cmd/get_pairing reads it, and a short vehicle id is looked up
+        # among its keys as a last resort (_resolve_vehicle_id).
+        self._cached_pairings = {}
 
         # Frida
         self.session = None
@@ -784,6 +1007,27 @@ class VWTokenRelay:
         # The swap cycles through this list round-robin.
         self._swap_vehicle_list = []  # populated from vehicle_ids once known
         self._swap_vehicle_index = 0  # index into _swap_vehicle_list
+
+        # Planned restart of the VW app (see APP_RESTART_DAYS above)
+        try:
+            self._app_restart_days = _parse_restart_days(APP_RESTART_DAYS)
+            self._app_restart_time = _parse_restart_time(APP_RESTART_TIME)
+        except ValueError as e:
+            log.warning("APP_RESTART: cannot read the planned restart (%s) — "
+                        "no planned restart until that is corrected", e)
+            self._app_restart_days = frozenset()
+            self._app_restart_time = (3, 0)
+        self._app_restart_on_low_memory = (
+            APP_RESTART_ON_LOW_MEMORY.strip().lower() not in ("false", "0", "no", "off"))
+        self._planned_restart_handled = None  # planned time dealt with (done, not needed, or missed)
+        self._app_restart_requested = False   # set by vw/cmd/app_restart, done by the keepalive
+        self._app_restart_running = False     # the app is being restarted on purpose
+        self._app_restart_waiting = None      # (reason, what is in the way) last logged
+        self._last_app_restart = None         # what vw/app_restart last said
+        self._last_memory_restart = None      # datetime of the last restart for memory
+        self._memory_held_logged = None       # datetime a tight but not restarted app was last logged
+        self._last_app_memory_check = None
+        self._app_heap_limit_mb = None        # read from the phone once
 
     # ── MQTT ────────────────────────────────────────────────────────
     def _setup_mqtt(self):
@@ -1744,40 +1988,28 @@ img{{max-width:100%;height:auto}}</style></head>
                                                           "search": search}))
                 except Exception as e:
                     log.error("UI_TAP: Failed: %s", e)
-        elif cmd == "vnc_restart":
-            # Restart droidVNC-NG on phone
-            try:
-                log.info("VNC: Restarting droidVNC-NG...")
-                VNC_PKG = "net.christianbeier.droidvnc_ng"
-                VNC_KEY = "vwrelay_vnc_local"
-                subprocess.run(
-                    ["adb", "shell", "am", "start-foreground-service",
-                     "-n", f"{VNC_PKG}/.MainService",
-                     "-a", f"{VNC_PKG}.ACTION_START",
-                     "--es", f"{VNC_PKG}.EXTRA_ACCESS_KEY", VNC_KEY,
-                     "--ei", f"{VNC_PKG}.EXTRA_PORT", "5900",
-                     "--ef", f"{VNC_PKG}.EXTRA_SCALING", "0.5"],
-                    capture_output=True, timeout=10)
-                # Re-establish port forwarding
-                subprocess.run(["adb", "forward", "tcp:15900", "tcp:5900"],
-                               capture_output=True, timeout=5)
-                log.info("VNC: Restarted successfully")
-            except Exception as e:
-                log.error("VNC: Restart failed: %s", e)
-        elif cmd == "vnc_stop":
-            try:
-                log.info("VNC: Stopping droidVNC-NG...")
-                VNC_PKG = "net.christianbeier.droidvnc_ng"
-                VNC_KEY = "vwrelay_vnc_local"
-                subprocess.run(
-                    ["adb", "shell", "am", "start-foreground-service",
-                     "-n", f"{VNC_PKG}/.MainService",
-                     "-a", f"{VNC_PKG}.ACTION_STOP",
-                     "--es", f"{VNC_PKG}.EXTRA_ACCESS_KEY", VNC_KEY],
-                    capture_output=True, timeout=10)
-                log.info("VNC: Stopped")
-            except Exception as e:
-                log.error("VNC: Stop failed: %s", e)
+        elif cmd == "app_restart":
+            # Restart the VW app on purpose, the way the planned restart
+            # does it.  Payloads:
+            #   "now"     — restart at the keepalive's next cycle
+            #   "status"  — (or nothing) read the app's memory and
+            #               publish it on vw/app_memory
+            # The restart itself is left to the keepalive thread, which
+            # owns the phone's screen.
+            sub = payload.strip().lower()
+            if sub == "now":
+                log.info("APP_RESTART: restart asked for by command")
+                self._app_restart_requested = True
+                self.mqttc.publish(
+                    f"{MQTT_TOPIC_PREFIX}/app_restart",
+                    json.dumps({"status": "requested",
+                                "at": datetime.now().isoformat(timespec="seconds")}))
+                self._recovery_event.set()
+            elif sub in ("", "status"):
+                threading.Thread(target=self._report_app_memory,
+                                 daemon=True).start()
+            else:
+                log.warning("APP_RESTART: Unknown sub-command: %s", sub)
         elif cmd == "vehicle_swap":
             # Control periodic vehicle swap.  Payloads:
             #   "on"  / "enable"  — enable periodic swap
@@ -2829,9 +3061,9 @@ img{{max-width:100%;height:auto}}</style></head>
         Checks cache FIRST (to avoid 403 retry cycles that kill Frida),
         then falls back to API if no cache exists."""
         # Check cache first — avoids wake/nav cycle that can kill Frida
-        cached = self._get_cached_pairing(vehicle_id)
+        cached = self._get_cached_pairing(vehicle_id, quiet=True)
         if cached:
-            log.info("Using cached pairing for RST (avoiding API call)")
+            log.info("Using cached pairing (avoiding API call)")
             return cached
 
         url = f"{BASE_URL}/pair/v1/vehicle/{vehicle_id}"
@@ -2876,14 +3108,17 @@ img{{max-width:100%;height:auto}}</style></head>
             log.error("Get pairing parse error: %s", e)
             return self._get_cached_pairing(vehicle_id)
 
-    def _get_cached_pairing(self, vehicle_id):
-        """Return cached pairing data captured from Frida traffic."""
+    def _get_cached_pairing(self, vehicle_id, quiet=False):
+        """Return cached pairing data captured from Frida traffic.
+
+        quiet: a miss is not an error (VW is asked next)."""
         with self._lock:
             cached = getattr(self, '_cached_pairings', {}).get(vehicle_id)
             if cached:
                 log.info("Using cached pairing for %s: id=%s", vehicle_id[:8], cached["pairingId"][:8])
                 return cached
-        log.error("No active pairing found for vehicle %s (API empty, no cache)", vehicle_id)
+        if not quiet:
+            log.error("No active pairing found for vehicle %s (API empty, no cache)", vehicle_id)
         return None
 
     def _cmd_ui_xml(self):
@@ -11142,7 +11377,11 @@ fi
         keepalive thread (via _recovery_event) to handle recovery.  This
         ensures a single thread owns all Frida USB operations at any time.
         """
-        log.warning("Frida detached: reason=%s crash=%s", reason, crash)
+        if self._app_restart_running:
+            log.info("Frida detached: reason=%s (the VW app is being "
+                     "restarted on purpose)", reason)
+        else:
+            log.warning("Frida detached: reason=%s crash=%s", reason, crash)
         if not self._running:
             return
 
@@ -11396,9 +11635,9 @@ fi
 
     def _next_keepalive_wait(self):
         """Seconds until the next keepalive cycle: the usual 3 minutes, but
-        timed so that a cycle lands just after the next token expiry and
-        just after the vehicle swap becomes due, and none starts in the
-        minute before either.
+        timed so that a cycle lands just after the next token expiry, just
+        after the vehicle swap becomes due and on a planned restart of the
+        app, and none starts in the minute before any of them.
 
         A cycle that starts shortly before an expiry is still busy when
         the token runs out (a wake takes most of a minute), and the swap
@@ -11424,6 +11663,9 @@ fi
         swap_in = self._seconds_to_vehicle_swap()
         if swap_in is not None and swap_in > 0:
             ahead.append((swap_in, swap_in + 1))
+        restart_in = self._seconds_to_planned_restart()
+        if restart_in is not None:
+            ahead.append((restart_in, restart_in + 1))
         if ahead and min(ahead)[0] <= 180 + 60:
             return min(ahead)[1]
         return 180
@@ -12328,6 +12570,290 @@ fi
                 retain=True,
             )
 
+    # ── Planned restart of the VW app ────────────────────────────────
+    def _app_restart_plan(self):
+        """The planned restart in words: "sun at 03:00", "daily at 04:30",
+        "none"."""
+        if not self._app_restart_days:
+            return "none"
+        if len(self._app_restart_days) == 7:
+            days = "daily"
+        else:
+            days = ",".join(_WEEKDAY_NAMES[day][:3]
+                            for day in sorted(self._app_restart_days))
+        return "%s at %02d:%02d" % (days, self._app_restart_time[0],
+                                    self._app_restart_time[1])
+
+    def _next_planned_restart(self):
+        """When the plan restarts the app next, or None without a plan."""
+        if not self._app_restart_days:
+            return None
+        return _restart_slot_after(datetime.now(), self._app_restart_days,
+                                   self._app_restart_time)
+
+    def _seconds_to_planned_restart(self):
+        """Seconds until the next planned restart, or None without a plan."""
+        coming = self._next_planned_restart()
+        if coming is None:
+            return None
+        return (coming - datetime.now()).total_seconds()
+
+    def _planned_restart_slot(self, now):
+        """The planned restart that is due now: its time, or None.
+
+        It is due from its time on, for PLANNED_RESTART_WINDOW_HOURS, until
+        it has been dealt with.  One that could not be done in that time is
+        dropped: the next one comes with the plan, and the memory check
+        restarts the app before then if it has to.
+        """
+        if not self._app_restart_days:
+            return None
+        slot = _restart_slot_at_or_before(now, self._app_restart_days,
+                                          self._app_restart_time)
+        if slot is None or slot == self._planned_restart_handled:
+            return None
+        if now - slot > timedelta(hours=PLANNED_RESTART_WINDOW_HOURS):
+            if self._started_at <= slot:  # the relay was running then
+                coming = self._next_planned_restart()
+                log.info("APP_RESTART: the restart planned for %s could not "
+                         "be done within %d hours and is dropped (next: %s)",
+                         slot.strftime("%a %H:%M"), PLANNED_RESTART_WINDOW_HOURS,
+                         coming.strftime("%a %Y-%m-%d %H:%M") if coming else "none")
+            self._planned_restart_handled = slot
+            return None
+        return slot
+
+    def _read_app_memory(self):
+        """One reading of the VW app's memory (see _parse_app_memory), with
+        the app's heap limit added.  None when the phone cannot be read or
+        the app is not running."""
+        try:
+            r = subprocess.run(
+                ["adb", "shell", _APP_MEMORY_COMMAND.format(pkg=VW_PACKAGE)],
+                capture_output=True, text=True, timeout=30)
+            mem = _parse_app_memory(r.stdout, VW_PACKAGE, datetime.now())
+        except Exception as e:
+            log.debug("APP_MEMORY: reading failed: %s", e)
+            return None
+        if mem is None:
+            return None
+        if self._app_heap_limit_mb is None:
+            try:
+                r = subprocess.run(
+                    ["adb", "shell", _APP_HEAP_LIMIT_COMMAND.format(pkg=VW_PACKAGE)],
+                    capture_output=True, text=True, timeout=30)
+                self._app_heap_limit_mb = _parse_heap_limit_mb(r.stdout)
+            except Exception as e:
+                log.debug("APP_MEMORY: reading the heap limit failed: %s", e)
+        if self._app_heap_limit_mb:
+            mem["java_heap_limit_mb"] = round(self._app_heap_limit_mb)
+        return mem
+
+    def _publish_app_memory(self, mem):
+        """Put a reading of the app's memory (None: it could not be read)
+        and the restart plan on vw/app_memory, retained."""
+        coming = self._next_planned_restart()
+        report = {
+            "checked_at": datetime.now().isoformat(timespec="seconds"),
+            "running": mem is not None,
+        }
+        if mem is not None:
+            report.update(mem)
+            report["started_at"] = mem["started_at"].isoformat(timespec="seconds")
+            report["uptime_h"] = round(mem["uptime_s"] / 3600, 1)
+            if mem.get("java_heap_mb") is not None and mem.get("java_heap_limit_mb"):
+                report["java_heap_pct"] = round(
+                    mem["java_heap_mb"] * 100 / mem["java_heap_limit_mb"], 1)
+            report["tight"] = _app_memory_tight(mem)
+        report.update({
+            "planned_restart": self._app_restart_plan(),
+            "next_planned_restart": (coming.isoformat(timespec="seconds")
+                                     if coming else None),
+            "restart_when_tight": self._app_restart_on_low_memory,
+            "last_restart": self._last_app_restart,
+        })
+        self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/app_memory",
+                           json.dumps(report), retain=True)
+
+    def _report_app_memory(self):
+        """Read the app's memory, log it and publish it.  Returns the
+        reading (None when it could not be read)."""
+        mem = self._read_app_memory()
+        if mem is None:
+            log.info("APP_MEMORY: cannot read the VW app's memory (phone "
+                     "away, or the app is not running)")
+        else:
+            log.info("APP_MEMORY: %s", _describe_app_memory(mem))
+        self._publish_app_memory(mem)
+        return mem
+
+    def _app_restart_blocked(self):
+        """What stands in the way of restarting the app right now, in
+        words, or None."""
+        if self._maintenance.is_set():
+            return "the relay is paused"
+        if not hasattr(self, '_ui_rst_lock'):
+            self._ui_rst_lock = threading.Lock()
+        if not self._ui_rst_lock.acquire(blocking=False):
+            return "a remote start is running"
+        self._ui_rst_lock.release()
+        if self._login_flow_active:
+            return "a login is in progress"
+        if self._keepalive_recovering:
+            return "a recovery is running"
+        if self._climate_in_flight:
+            return "a climate command is running"
+        if not self._adb_check():
+            return "the phone cannot be reached"
+        return None
+
+    def _restart_app(self, reason, why, before=None):
+        """Restart the VW app on purpose and report it on vw/app_restart.
+
+        The same steps as a recovery (_wake_app_full_restart: stop, start,
+        attach Frida, back to the car's screen), but nothing has failed:
+        it is not counted as a recovery attempt, and the Frida detach it
+        causes is expected.  The app is brought back to the car it was
+        showing, so the rotation carries on where it was.
+
+        reason: "schedule", "memory" or "command"; why: the same in words
+        for the log.  Returns True when the app is back with Frida
+        attached.  When it is not, the keepalive finds it at its next
+        cycle like any other app that has gone away.
+        """
+        car = self._car_on_screen()
+        started = datetime.now()
+        log.info("APP_RESTART: restarting the VW app (%s)%s", why,
+                 "" if before is None else " — " + _describe_app_memory(before))
+        self._app_restart_requested = False
+        self._app_restart_running = True
+        self._keepalive_recovering = True
+        self.session = None
+        self.script = None
+        self._prev_frida_diag = None
+        try:
+            self._wake_app_full_restart(target_vid=car)
+        finally:
+            self._keepalive_recovering = False
+            self._app_restart_running = False
+        ok = self.session is not None and self.script is not None
+        took = round((datetime.now() - started).total_seconds())
+        if reason == "memory":
+            self._last_memory_restart = started
+
+        after = self._read_app_memory()
+        self._last_app_memory_check = datetime.now()
+        self._last_app_restart = {
+            "at": started.isoformat(timespec="seconds"),
+            "reason": reason,
+            "why": why,
+            "ok": ok,
+            "took_s": took,
+            "app_mb_before": before.get("rss_mb") if before else None,
+            "app_mb_after": after.get("rss_mb") if after else None,
+            "java_heap_mb_before": before.get("java_heap_mb") if before else None,
+            "java_heap_mb_after": after.get("java_heap_mb") if after else None,
+        }
+        self.mqttc.publish(f"{MQTT_TOPIC_PREFIX}/app_restart",
+                           json.dumps(dict(self._last_app_restart, status="done" if ok else "failed")),
+                           retain=True)
+        self._publish_app_memory(after)
+        if ok:
+            log.info("APP_RESTART: done in %d s — the app is back and Frida "
+                     "is attached%s", took,
+                     "" if after is None else " (" + _describe_app_memory(after) + ")")
+        else:
+            log.warning("APP_RESTART: the app is not back with Frida attached "
+                        "after %d s — the keepalive takes it from here", took)
+        return ok
+
+    def _app_restart_check(self):
+        """Once per keepalive cycle: read the app's memory when that is due
+        (every APP_MEMORY_CHECK_MINUTES) and restart the app when a
+        restart is due.
+
+        A restart is due when one was asked for (vw/cmd/app_restart), at
+        the planned times, and when memory is tight.  Returns True when
+        the app was restarted; the cycle ends there.
+        """
+        now = datetime.now()
+        mem = None
+        if (self._last_app_memory_check is None
+                or now - self._last_app_memory_check
+                >= timedelta(minutes=APP_MEMORY_CHECK_MINUTES)):
+            self._last_app_memory_check = now
+            mem = self._report_app_memory()
+
+        reason = why = None
+        if self._app_restart_requested:
+            reason, why = "command", "asked for by command"
+        else:
+            slot = self._planned_restart_slot(now)
+            if slot is not None:
+                if mem is None:
+                    mem = self._read_app_memory()
+                if mem is None:
+                    return False  # nothing to go by: the next cycle looks again
+                if mem["started_at"] >= slot:
+                    log.info("APP_RESTART: the restart planned for %s is not "
+                             "needed — the app was started at %s",
+                             slot.strftime("%a %H:%M"),
+                             mem["started_at"].strftime("%H:%M"))
+                    self._planned_restart_handled = slot
+                elif mem["uptime_s"] < APP_RESTART_MIN_APP_AGE_MIN * 60:
+                    log.info("APP_RESTART: the restart planned for %s is "
+                             "left out — the app was started only %d "
+                             "minutes ago", slot.strftime("%a %H:%M"),
+                             mem["uptime_s"] // 60)
+                    self._planned_restart_handled = slot
+                else:
+                    reason, why = "schedule", "planned for %s" % slot.strftime("%a %H:%M")
+            if reason is None and mem is not None and self._app_restart_on_low_memory:
+                tight = _app_memory_tight(mem)
+                if tight:
+                    held_back = None
+                    if mem["uptime_s"] < APP_RESTART_MIN_APP_AGE_MIN * 60:
+                        held_back = ("the app was started only %d minutes ago"
+                                     % (mem["uptime_s"] // 60))
+                    elif (self._last_memory_restart is not None
+                          and now - self._last_memory_restart
+                          < timedelta(hours=APP_MEMORY_RESTART_GAP_HOURS)):
+                        held_back = ("the app was already restarted for memory at %s"
+                                     % self._last_memory_restart.strftime("%H:%M"))
+                    if held_back is None:
+                        reason, why = "memory", "memory is tight: " + tight
+                    elif (self._memory_held_logged is None
+                          or now - self._memory_held_logged
+                          >= timedelta(hours=APP_MEMORY_RESTART_GAP_HOURS)):
+                        self._memory_held_logged = now
+                        log.warning("APP_MEMORY: memory is tight (%s), but %s — "
+                                    "another restart would not help, so the "
+                                    "app is left running", tight, held_back)
+        if reason is None:
+            return False
+
+        blocked = self._app_restart_blocked()
+        if blocked:
+            if self._app_restart_waiting != (reason, blocked):
+                self._app_restart_waiting = (reason, blocked)
+                log.info("APP_RESTART: a restart of the VW app is due (%s) "
+                         "but %s — waiting", why, blocked)
+            if reason == "memory":
+                # Look again with the next cycle, not in half an hour.
+                self._last_app_memory_check = None
+            return False
+        self._app_restart_waiting = None
+
+        if mem is None:
+            mem = self._read_app_memory()  # for the before and after figures
+        self._restart_app(reason, why, mem)
+        # Whatever the restart was for, it also does for a planned one
+        # that is due.
+        slot = self._planned_restart_slot(datetime.now())
+        if slot is not None:
+            self._planned_restart_handled = slot
+        return True
+
     # ── Keep-alive loop ─────────────────────────────────────────────
     def _keepalive_loop_safe(self):
         """Wrapper ensuring the keepalive thread never dies silently.
@@ -12727,6 +13253,16 @@ fi
 
             with self._lock:
                 has_any_token = bool(self.tokens) or self.global_token
+
+            # ── Planned restart of the VW app, and its memory ──
+            # Before the swap and the reopen: a restarted app renews what
+            # has run out the way a reopened one does, and what comes due
+            # while it restarts gets the next cycle.
+            try:
+                if self._app_restart_check():
+                    continue
+            except Exception as e:
+                log.error("KEEPALIVE: App restart check error (non-fatal): %s", e)
 
             # ── Periodic vehicle swap ──
             # Rotate between vehicles so both get fresh tokens.
@@ -13136,6 +13672,11 @@ fi
         log.info("=" * 60)
         log.info("VW Token Relay v%s running%s", RELAY_VERSION, " (NO FRIDA)" if not frida_ok else "")
         log.info("  MQTT: %s:%d", self.mqtt_host, self.mqtt_port)
+        next_restart = self._next_planned_restart()
+        log.info("  VW app restart: planned %s%s; when memory is tight: %s",
+                 self._app_restart_plan(),
+                 next_restart.strftime(" (next %a %Y-%m-%d %H:%M)") if next_restart else "",
+                 "yes" if self._app_restart_on_low_memory else "no")
         log.info("  Topics:")
         log.info("    %s/tokens       — current token state (retained)", MQTT_TOPIC_PREFIX)
         log.info("    %s/status       — online/offline (retained)", MQTT_TOPIC_PREFIX)
@@ -13150,6 +13691,8 @@ fi
         log.info("    %s/cmd/update_pif     — refresh Play Integrity fingerprint", MQTT_TOPIC_PREFIX)
         log.info("    %s/cmd/wake_app       — force app refresh", MQTT_TOPIC_PREFIX)
         log.info("    %s/cmd/force_recovery — HA auto-recovery trigger", MQTT_TOPIC_PREFIX)
+        log.info("    %s/cmd/app_restart    — now: restart the VW app; status: read its memory", MQTT_TOPIC_PREFIX)
+        log.info("    %s/app_memory         — the VW app's memory and restart plan (retained)", MQTT_TOPIC_PREFIX)
         log.info("    %s/pipeline_health    — overall pipeline status (retained)", MQTT_TOPIC_PREFIX)
         log.info("    %s/recovery_result    — force_recovery outcome", MQTT_TOPIC_PREFIX)
         log.info("    %s/cmd/vehicle_status — send vehicle_id", MQTT_TOPIC_PREFIX)

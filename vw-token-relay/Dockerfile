@@ -23,13 +23,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy Frida agent (v3.3: no Java bridge — pure native SSL hooks)
+# Copy Frida agent (v3.4: no Java bridge — pure native SSL hooks)
 # Java bridge removed due to SIGSEGV in art::FindFieldJNI on Android 16.
 # No frida-compile needed: agent has no npm imports.
 COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261226-v1.61.14-drop-the-dead-preferences-scan" > /tmp/.build_marker
+RUN echo "force-rebuild-20261227-v1.61.15-planned-app-restart" > /tmp/.build_marker
 
 # Pass add-on version into the image so the relay can log it.
 ARG BUILD_VERSION
