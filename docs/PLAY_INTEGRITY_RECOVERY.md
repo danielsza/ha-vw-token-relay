@@ -1,5 +1,21 @@
 # Play Integrity Recovery — Moto G Pure (ellis) diagnosis & findings
 
+> **Historical — not a procedure for the current setup.** This is the log of an
+> incident in September 2026 on the first relay phone, a Moto G Pure with
+> Magisk, TrickyStore / TEESimulator, Play Integrity Fork and a public keybox.
+> That phone is gone. Since December 2026 the relay runs on a Moto G15 Power
+> with stock firmware and APatch, which passes Play Integrity (STRONG) with the
+> phone's own keys: no PIF, no fingerprint spoofing, no Tricky Store and no
+> keybox. See [Play Integrity Result](../vw-token-relay/README.md#play-integrity-result)
+> and the [Phone Setup Guide](../vw-token-relay/README.md#phone-setup-guide) in
+> the add-on's README. Nothing below should be applied to that setup; the
+> modules and keybox sources named here are not used any more.
+>
+> One difference to keep in mind: this incident began with
+> `pm clear com.google.android.gms` on a phone that spoofed its identity. On
+> the current phone the same command is a documented recovery step, and the
+> relay runs it itself in some of its recovery paths.
+
 This documents the Sept 2026 incident where the relay phone dropped to
 `NO_INTEGRITY` and the full diagnostic chain, so it doesn't have to be
 re-derived from scratch next time.
@@ -104,7 +120,7 @@ this is the current known-good rebuild procedure.
 - With **no** spoofing modules loaded: `am broadcast -a
   android.server.checkin.CHECKIN` → `Checkin ... SUCCESS`.
 - Verified `android_id` is now **populated** (was empty before):
-  `gservices.db` → `android_id = 0000000000000000000`, `device_country = ca`,
+  `gservices.db` → `android_id` has a value (removed from this log), `device_country = ca`,
   1392 rows. This is the registration whose absence broke everything.
 - `sqlite3` is not on the device; pull `gservices.db` and read it on a host.
 
@@ -150,7 +166,7 @@ this is the current known-good rebuild procedure.
   Canary fingerprint + (c) the valid keybox together.** With no account, keep
   PIF configless (BASIC) — that's why `RENEW_PIF=0` for now.
 - **Next step to reach DEVICE:** sign the Google account back in
-  (`user@example.com`) — either via the relay's `vw/cmd/refresh_google` once
+  — either via the relay's `vw/cmd/refresh_google` once
   the relay is reconnected, or manually — then re-enable the Canary fingerprint
   (`RENEW_PIF=1` / run autopif) and reboot; re-test SPIC.
 

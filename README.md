@@ -12,3 +12,13 @@ Captures Play Integrity tokens and OAuth credentials from the VW myVW app via Fr
 ## Documentation
 
 See the [add-on README](vw-token-relay/README.md) for full documentation, setup guide, and troubleshooting.
+
+Other documents in this repository:
+
+- [Remote start dev notes](vw-token-relay/DEV_NOTES_REMOTE_START.md): how the remote start for ICE cars was worked out, and why only the UI-driven way is used
+- [Play Integrity recovery log](docs/PLAY_INTEGRITY_RECOVERY.md): historical, about the first relay phone; not a procedure for the current setup
+
+Related repositories:
+
+- [danielsza/CarConnectivity-connector-volkswagen-na](https://github.com/danielsza/CarConnectivity-connector-volkswagen-na): the CarConnectivity connector that reads the relay's tokens from MQTT
+- [danielsza/carconnectivity-addon](https://github.com/danielsza/carconnectivity-addon): CarConnectivity as a Home Assistant add-on with that connector and a token relay setting

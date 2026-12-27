@@ -23,7 +23,7 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
   - [APatch](https://github.com/bmax121/APatch) for root (patches `boot.img` kernel — hides root at kernel level, no Zygisk/PIF needed). **Magisk is NOT recommended** — Zygisk is broken on some devices (confirmed broken on MediaTek Helio G37 / Android 15), and without Zygisk, PIF can't inject, so GMS detects root and PI drops to BASIC after the GMS attestation cache refreshes.
   - myVW app installed and logged in
   - USB debugging enabled
-  - Frida server running (`frida-server-17.22.2-android-arm64` recommended — must match your `frida-tools` version)
+  - Frida server on the phone in the same version as the Frida client inside the add-on: `frida-server-17.32.2-android-arm64` as of v1.61.14. The add-on compares the two at every start and, when they differ, downloads the matching arm64 server and pushes it to the phone itself
 - USB connection from phone to HA host
 - Mosquitto MQTT broker on HA
 
@@ -37,14 +37,24 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
 - A swap brings a new token only to a car whose token has run out, so after something else put a car on screen (a remote start, a restart) the next car's turn waits until its token has run out; both cars hold a valid token in the meantime
 - Force-restarts the app only once a token that should be valid has been expired for 5 minutes
 - Auto-recovers from Frida crashes, silent detaches, ADB disconnects, and app restarts
+- Reports its state on `vw/pipeline_health` (retained JSON: `status` is `healthy`, `degraded`, `critical`, `dead`, `maintenance` or `auto_paused`, plus `frida`, `tokens_valid`, `on_screen`, token age and failure counters) and the expiry of every token it holds on `vw/tokens`
+- Pauses itself after 10 failed logins in a row instead of hammering VW's login. It first checks whether Play Store is still signed in (`vw/playstore_health`); if not, it tries to sign it in again and, when that does not help, clears the data of Google Play services and reboots the phone. Only after that does it stop, and it says so on `vw/auto_paused`, `vw/maintenance` and `vw/notify`. `vw/cmd/resume` or the web remote starts it again, and the pause also ends by itself once the app has logged in again
 
 ### Vehicle Commands (via MQTT)
 - **Lock/Unlock:** `vw/cmd/lock` / `vw/cmd/unlock` — send vehicle UUID as payload
-- **Climate start/stop:** `vw/cmd/climate_start` / `vw/cmd/climate_stop` — send vehicle UUID as payload. Every command ends with exactly one message on `vw/<first 8 chars of UUID>/climate` with `status`, `outcome` and `ok` (`true` when the car took the command, `false` when it did not): `COMPLETED`/`ACKNOWLEDGED` with VW's outcome, `TIMEOUT` if the car did not answer within ~2 minutes, `REJECTED` if VW stayed busy, `FAILED` if the command could not be sent, `SKIPPED` for a duplicate of a command the car took less than 5 minutes ago. `pending`, `waiting` and in-progress polls go to `vw/<first 8 chars>/climate/progress`. While VW is still processing another request for the car (`403 EV_THRESHOLD_EXCEEDED` — typically a temperature change sent just before the start) the relay offers the command again every 20 s for up to 5 minutes instead of failing, so a script can set the temperature and send the start right after. In a Home Assistant `wait_for_trigger`, an MQTT trigger on the result topic ends on that one final message; read `{{ wait.trigger.payload_json.ok }}`. A command that failed or timed out can be retried right away; a stop re-opens start and the reverse.
+- **Climate start/stop:** `vw/cmd/climate_start` / `vw/cmd/climate_stop` — send vehicle UUID as payload. This is the EV pre-trip climatisation (`/ev/v1/vehicle/{vehicle_id}/pretripclimate/start|stop`). Every command ends with exactly one message on `vw/<first 8 chars of UUID>/climate` with `status`, `outcome` and `ok` (`true` when the car took the command, `false` when it did not): `COMPLETED`/`ACKNOWLEDGED` with VW's outcome, `TIMEOUT` if the car did not answer within ~2 minutes, `REJECTED` if VW stayed busy, `FAILED` if the command could not be sent, `SKIPPED` for a duplicate of a command the car took less than 5 minutes ago. `pending`, `waiting` and in-progress polls go to `vw/<first 8 chars>/climate/progress`. While VW is still processing another request for the car (`403 EV_THRESHOLD_EXCEEDED` — typically a temperature change sent just before the start) the relay offers the command again every 20 s for up to 5 minutes instead of failing, so a script can set the temperature and send the start right after. In a Home Assistant `wait_for_trigger`, an MQTT trigger on the result topic ends on that one final message; read `{{ wait.trigger.payload_json.ok }}`. A command that failed or timed out can be retried right away; a stop re-opens start and the reverse.
 - **Remote start (ICE):** `vw/cmd/ui_remote_start` / `vw/cmd/ui_remote_start_stop` — drives the app's UI to start/stop the engine (see below)
 - **Vehicle status:** `vw/cmd/vehicle_status` — queries vehicle data
-- **Wake app:** `vw/cmd/wake_app` — force token refresh
+- **Wake app:** `vw/cmd/wake_app` — brings the VW app to the front and back to a car's screen
+- **Pause / resume:** `vw/cmd/pause` stops the keepalive (reopening and restarting the app, auto-login) and the vehicle rotation so the phone can be used by hand; Frida stays attached, so tokens the app renews by itself are still relayed. `vw/cmd/resume` continues. `vw/cmd/maintenance` with `on`/`off` does the same. The state is on `vw/maintenance`
+- **Force recovery:** `vw/cmd/force_recovery` — restarts the VW app and reattaches Frida; the outcome goes to `vw/recovery_result`. Meant for a Home Assistant automation that watches `vw/pipeline_health`
+- **Token state:** `vw/cmd/get_tokens` — publishes `vw/tokens` again
 - **Vehicle rotation:** `vw/cmd/vehicle_swap` — `now` moves the app to the next car at once, `off`/`on` stops and resumes the rotation, a number (5–240) sets the minutes between swaps until the relay restarts (default 25), `status` publishes the state to `vw/vehicle_swap`. `vw/cmd/switch_vehicle` with a vehicle UUID puts that car on screen
+
+The relay has more commands for debugging the phone (screenshots, taps, shell commands with or without root, file transfer, fastboot; see `_on_mqtt_message` in the source). Whoever may publish to `vw/cmd/#` on the broker can therefore run commands as root on the phone, so keep the broker's access limited. Two commands should not be used on a working setup:
+
+- `vw/cmd/clear_data` wipes the VW app's data (`pm clear`). That also destroys the phone's pairing with each car, which remote start needs, and the app has to be logged in again. No recovery path of the relay uses it.
+- `vw/cmd/remote_start` / `vw/cmd/remote_start_stop` are the API-based remote start described below. Use the `ui_` commands instead.
 
 ### Remote Start (ICE/hybrid vehicles)
 
@@ -52,34 +62,47 @@ Two approaches were tested:
 
 | Approach | How it works | Status |
 |----------|-------------|--------|
-| **Native API** | Two-challenge SPIN flow → roToken → POST/DELETE to `/rst/v1`. | Blocked — `/climateControl/check` returns 403 without a server-side captcha that only the VW app's native `SpinService.createCaptcha()` can create. Dead end for pure API. |
+| **Native API** | Two-challenge SPIN flow → roToken → POST/DELETE to `/rst/v1`. | **Do not use.** `/climateControl/check` returns 403 without a server-side captcha that only the VW app's native `SpinService.createCaptcha()` can create, so the relay first moves the app to the car and then sends the requests itself. On the 2024 Atlas the POST caused the car to lock up. |
 | **UI-driven** | Relay drives the VW app's own Remote Start button via uiautomator. Handles SPIN entry, device pairing, and result detection. | **Working** — this is the only viable approach. |
 
-The UI-driven path is the only way to do remote start. The relay navigates the VW app's UI automatically: vehicle dashboard → "Remote start" → "Start/Stop" → enter SPIN → confirm.
+The UI-driven path is the only way to do remote start. The relay force-stops the VW app, starts it again and navigates its UI automatically: vehicle dashboard → "Remote start" → "Start/Stop" → enter SPIN → confirm. While it does, the keepalive and the vehicle rotation are paused (`vw/maintenance` is `on`), and a second request is turned away (`blocked`) until the first has finished.
+
+Progress and the result are published on `vw/{vehicle_id}/remote_start`: `command_received`, `ui_start_initiated` / `ui_stop_initiated`, then `ui_start_completed` / `ui_stop_completed` with the text the app showed (the relay got through the app's flow and the app reported no error; it does not check the engine itself), or `error` with the app's message, `pairing_required` if the app asks to pair the phone first, `failed` if the phone cannot be reached. `vw/cmd/ui_remote_start_dry` opens the Remote start sheet and stops there, without starting the engine.
+
+**Do not use the API commands (`vw/cmd/remote_start`, `vw/cmd/remote_start_stop`) on a car** (see the table above). They are still in the code for reference; `vw/cmd/remote_start_dry` runs the API steps up to `/check` and stops before the POST. More history in [DEV_NOTES_REMOTE_START.md](DEV_NOTES_REMOTE_START.md).
 
 ### Vehicle Data (published to MQTT)
-- `vw/{vehicle_id}/power` — fuel/charge level, range
+
+The relay republishes what the VW app itself fetches. The app only asks about the car it is showing, about every 10 seconds, so a car's topics are fresh while it is on screen and keep their last value (retained) while another car has its turn: 25 minutes on, 25 minutes off with two cars and the default rotation. VW's cloud answers with the car's last report, so asking often does not make the data newer than that report. For values that have to be current for every car, use CarConnectivity, which asks for each car itself.
+
+- `vw/{vehicle_id}/power` — range and fuel level from the general status. **Not usable for an EV:** for the ID. Buzz it read 243 km and 0 % on 27 December 2026 while the battery status said 246 km at 79 %, and the same 243 km a few days earlier when the app showed 221 km. The battery values are in the EV summary below
 - `vw/{vehicle_id}/odometer` — mileage
-- `vw/{vehicle_id}/location` — GPS coordinates
-- `vw/{vehicle_id}/doors` — door/window/lock status
-- `vw/{vehicle_id}/climate` — climatization state
-- `vw/{vehicle_id}/charging` — EV charging data
+- `vw/{vehicle_id}/location` — parked position with its timestamp
+- `vw/{vehicle_id}/doors` — door and lock status
+- `vw/{vehicle_id}/windows`, `vw/{vehicle_id}/lights`
+- `vw/{vehicle_id}/rvs_raw` — the whole status response (not retained)
+- `vw/{vehicle_id}/capabilities`, `vw/garage` — what the account may do with the car, and the list of cars
+- `vw/api_response` — every other API response the app receives, as `{"url", "method", "body"}` (not retained, body cut at 4000 characters). With an EV on screen this includes `/ev/v1/user/{user_id}/vehicle/{vehicle_id}/summary` every 10 seconds: battery, plug, charging and climate status in one response. The relay passes it on unparsed
+- `vw/{vehicle_id}/climate`, `vw/{vehicle_id}/charging` — filled from the separate EV endpoints (`/ev/v1/vehicle/{vehicle_id}/…`). With app version 2026.10.23 the car's screen asks for the combined summary instead, so its regular polling no longer refreshes these two: in December 2026 `climate` held nothing and `charging` only the acknowledgement of a charging command, which is taken from the same URLs. Neither is the result of a climate command; that goes to `vw/<first 8 chars of UUID>/climate`
+
+For an ICE car the app sometimes polls only the location (`/rvs/v1/location/vehicle/{vehicle_id}`, on `vw/api_response`), and the status topics above are then not refreshed. This was seen after the app had been moved to the car by a swap; reopening the app brought the status requests back.
 
 ### Play Integrity Auto-Fix
-- Monitors token freshness (PIF health check every ~20 min)
-- If tokens go stale (>45 min), escalates through three levels:
+- At start: on an APatch phone the add-on installs nothing and warns in its log if a PIF module is still enabled. On a phone without APatch that has neither a PIF module nor Tricky Store it downloads PlayIntegrityFork v17, installs it through Magisk and reboots the phone
+- Monitors token freshness as part of the keepalive loop. The scheduled PIF fingerprint updater is off; `vw/cmd/update_pif` runs it by hand
+- If no new token has arrived for more than 45 minutes, escalates through three levels, at most one step every 30 minutes. A logged-out app that is still being logged back in is not counted as a Play Integrity failure (`login_recovering`):
   1. **Level 1:** Updates PIF fingerprint + reboots phone with boot-loop protection. Only on Magisk/KernelSU phones with an enabled PIF module — skipped on APatch, where there is no fingerprint to update (send `force` to `vw/cmd/update_pif` to run it anyway)
   2. **Level 2:** Removes and re-adds the Google account on the phone (fixes stale Finsky credentials that cause PI to drop to BASIC). Requires `google_email` and `google_password` in config.
   3. **Level 3+:** Notifies user, keeps retrying PIF updates
 - Unlocks screen after reboot (wake + dismiss-keyguard + swipe + home)
-- Publishes health status to `vw/pif_health` (healthy/degraded/cooldown/critical)
+- Publishes health status to `vw/pif_health` (healthy/login_recovering/degraded/cooldown/critical)
 - Google account refresh status published to `vw/google_refresh`
 
 ### Error Notifications
 - Publishes errors to `vw/error`, `vw/pif_health`, `vw/pif_update`, `vw/auto_login`
 - Designed to pair with HA automations for iOS/Android push notifications
 
-## Frida Agent — Native SSL Hooks (v3.1)
+## Frida Agent — Native SSL Hooks (v3.4)
 
 The Frida agent captures tokens by hooking BoringSSL at the native (C) level rather than at Java. This is critical for Android 16 compatibility:
 
@@ -89,10 +112,10 @@ The Frida agent captures tokens by hooking BoringSSL at the native (C) level rat
 | `Java.registerClass` | Registers new Java class via JNI | **Crashes** — null pointer in `art::JNI::CallObjectMethod` at ~4s |
 | **Native `Interceptor.attach`** | Patches first instruction of C functions | **Works** — no ART structs modified, GC-safe |
 
-The agent hooks three BoringSSL functions:
+The agent hooks four BoringSSL functions:
 
-- **`SSL_set_alpn_protos`** — Strips `h2` from ALPN negotiation, forcing HTTP/1.1 so traffic is parseable as plain text
-- **`SSL_write`** — Captures outgoing HTTP requests (method, path, Host, Authorization headers)
+- **`SSL_set_alpn_protos`** and **`SSL_CTX_set_alpn_protos`** — Strip `h2` from ALPN negotiation, per connection and per context, forcing HTTP/1.1 so traffic is parseable as plain text
+- **`SSL_write`** — Captures outgoing HTTP requests (method, path, Host, Authorization headers) and the app's own `x-app-*` / `x-user-*` headers, which the relay then uses for its own API calls instead of built-in defaults
 - **`SSL_read`** — Captures incoming HTTP responses, handles chunked transfer encoding and gzip decompression via native zlib
 
 Since v1.59.4 the agent uses no Java at all: `frida-java-bridge` itself crashed the app, so it was removed, and the RPC exports that needed it (`readSharedPrefs`, `signWithKeystore`, `listKeystoreAliases`, `evalReactNative`) only return an error. The relay no longer calls `readSharedPrefs` to look for tokens (v1.61.14); every token comes from the native hooks.
@@ -106,7 +129,7 @@ The agent is a single file with no imports and is copied into the image as it is
 3. Install this add-on from the [add-on repository](https://github.com/danielsza/ha-vw-token-relay)
 4. Configure MQTT credentials and VW account details
 5. Start the add-on — tokens should appear on `vw/token_relay` within 2 minutes
-6. Point your CarConnectivity config at the MQTT token source
+6. Point your CarConnectivity config at the MQTT token source (see [Connecting CarConnectivity](#connecting-carconnectivity))
 
 ## Configuration
 
@@ -127,6 +150,31 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 | `google_email` | Google account email on phone (for auto-refresh when PI drops) |
 | `google_password` | Google account password (for auto-refresh when PI drops) |
 | `log_level` | Log verbosity: info, debug, warning, error |
+| `vnc_enabled`, `vnc_password` | No longer used. The VNC server on the phone was replaced by the web remote below; the two options and the 5900 port mapping are leftovers and change nothing |
+
+### Web remote
+
+**Open Web UI** on the add-on page shows the phone's screen and lets you tap, long-press, swipe, press keys and type on it. It also has a button to pause and resume the relay, one to reboot the phone, and a field for the Google 2-step code that the Google account refresh may ask for. Screens that Android marks as secure, such as the Play Store's password prompt, show up black there and in screenshots.
+
+### Connecting CarConnectivity
+
+The relay only publishes tokens; CarConnectivity needs a Volkswagen North America connector that reads them from MQTT instead of logging in at VW:
+
+- **[danielsza/CarConnectivity-connector-volkswagen-na](https://github.com/danielsza/CarConnectivity-connector-volkswagen-na)**, the connector of the reference setup. Set `"token_source": "mqtt"` and the broker (`mqtt_host`, `mqtt_port`, `mqtt_user`, `mqtt_pass`, `mqtt_token_topic`) in the connector's config; its README has an example. In Home Assistant the [CarConnectivity add-on fork](https://github.com/danielsza/carconnectivity-addon) installs this connector and has a **Token relay** section for these settings.
+- The upstream connector, [zackcornelius/CarConnectivity-connector-volkswagen-na](https://github.com/zackcornelius/CarConnectivity-connector-volkswagen-na), has a relay mode of its own (`"play_integrity_mqtt"`, default topic `vw/token_relay`); see its README.
+
+Either way the connector uses the token on `vw/token_relay`. When that token has expired, the fork's connector publishes to `vw/cmd/wake_app` and waits for a new one.
+
+### What the add-on does to the phone when it starts
+
+Every time the relay process starts (add-on start, and again after a crash), the start script `rootfs/opt/entrypoint.sh`:
+
+- stores the add-on's ADB key on the phone, so that the phone keeps accepting it after a reboot
+- replaces `frida-server` when its version differs from the add-on's Frida client, then starts it
+- handles the PIF module as described under [Play Integrity Auto-Fix](#play-integrity-auto-fix)
+- force-stops and starts the VW app, keeps the screen on while plugged in, and switches off Google Autofill and Credential Manager (their pop-ups get in the way of the VW login)
+
+> **Warning: a phone in fastboot mode gets a boot image flashed.** If a device is in fastboot mode when the relay process starts, the script flashes `/data/new-boot.img` or `/share/new-boot.img` to `boot_a` when one of them exists. When neither exists, it downloads the stock `boot.img` of the Moto G15 Power (`lamu`, build VVTA35.51-137), flashes that to `boot_a`, makes slot `a` active and reboots. This is left over from recovering the reference phone. On that phone it would put an unpatched kernel of an older build in place of the APatch one (the phone now runs VVTA35.51-153); on any other model it would write a foreign boot image. Do not leave a phone in fastboot mode connected to the Home Assistant host while this add-on is running.
 
 ## Phone Setup Guide
 
@@ -134,7 +182,7 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 2. **Keep stock firmware** — Do **not** flash a custom ROM. Stock manufacturer firmware is required for STRONG Play Integrity. Custom ROMs (LineageOS, etc.) cause vbmeta hash mismatches — the TEE's RKP CSR contains a non-certified `vbmeta_digest`, so Google marks the attestation keys as `NOT_APPROVED`, which limits PI to BASIC. Stock firmware's vbmeta hash matches the certified build, so Google issues `APPROVED` RKP keys natively. If you've already flashed a custom ROM, flash back to stock (skip `lk.img` if using kaeru to preserve bootloader unlock).
 3. **Root with APatch** — Download [APatch](https://github.com/bmax121/APatch/releases) and install the APK on the phone. Use APatch to patch your stock `boot.img` (not `init_boot.img` — APatch patches the kernel, not the ramdisk). Flash the patched image to the active boot slot (e.g., `fastboot flash boot_a apatch_patched.img -S 32M`). Open the APatch app, install AndroidPatch when prompted, and grant root to `shell`. **Important:** Keep `init_boot` stock — do not install Magisk on it. **Coming from Magisk?** Disable or remove everything left in `/data/adb/modules` (Play Integrity Fix/Fork, Zygisk Next/NeoZygisk, Tricky Store) and delete `/data/adb/pif.prop` — APatch loads whatever is in that folder, just like Magisk did (see [Troubleshooting](#troubleshooting)).
 4. **Why APatch over Magisk?** APatch hides root at the kernel level — it modifies the kernel in `boot.img` but leaves `init_boot` (ramdisk) completely stock. GMS attestation checks the ramdisk and sees no modifications, so it never detects root. This means no Zygisk module manager, no PIF fingerprint spoofing, and no external keybox — the phone's genuine identity passes STRONG PI on its own. Magisk modifies `init_boot` and relies on Zygisk + PIF to hide those changes from GMS. On some devices (confirmed: MediaTek Helio G37 / Android 15), **both** Magisk's built-in Zygisk and NeoZygisk's ptrace injection fail silently, leaving root completely exposed to GMS. Even when Magisk "works" initially, it only lasts until GMS refreshes its attestation cache (typically minutes to hours) — then PI drops to BASIC and VW login fails.
-5. **Install Frida server** — download `frida-server-17.22.2-android-arm64` (or `-arm` for 32-bit) from [Frida releases](https://github.com/frida/frida/releases). Push to `/data/local/tmp/frida-server`, chmod +x. The add-on starts it automatically via ADB.
+5. **Install Frida server** — download `frida-server-17.32.2-android-arm64` (or `-arm` for 32-bit) from [Frida releases](https://github.com/frida/frida/releases); the version has to match the Frida client pinned in the add-on's `Dockerfile`. Push to `/data/local/tmp/frida-server`, chmod +x. The add-on starts it automatically via ADB. When a later add-on version moves to a newer Frida, the add-on replaces the server on the phone with the matching arm64 build at its next start (a 32-bit phone gets the arm64 build too and needs the right one pushed by hand).
 6. **Install myVW** — sideload APK, log in, grant all permissions
 7. **Enable USB debugging** — Developer Options → USB Debugging
 8. **Keep screen on** — `adb shell settings put global stay_on_while_plugged_in 3`
@@ -152,8 +200,8 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 | OS | Stock Motorola Android 15 (build VVTA35.51-153) |
 | Root | [APatch](https://github.com/bmax121/APatch) v11307 (KernelPatch 0.14.0) — patches `boot.img` kernel, not `init_boot` ramdisk |
 | PI spoofing | None needed — no Zygisk, no PIF, no keybox. APatch kernel-level hiding + stock firmware = genuine STRONG PI |
-| Frida server | 17.22.2-android-arm64 |
-| Frida agent | v3.1 — native SSL hooks via `Interceptor.attach` (GC-safe) |
+| Frida server | 17.32.2-android-arm64 (client in the add-on: `frida` 17.32.2) |
+| Frida agent | v3.4 — native SSL hooks via `Interceptor.attach` (GC-safe), no Java bridge |
 | myVW package | `com.vw.carnet.releaseca` (Canada) |
 | PI verdict | **MEETS_STRONG_INTEGRITY** |
 | Bootloader | Unlocked via [kaeru](https://github.com/R0rt1z2/kaeru) v2.0.0 (spoofs locked state) |
@@ -218,11 +266,11 @@ match, as they share the same region token (`ca00` vs `us00`):
 With those two set, the relay derives everything else per-region:
 
 - The OIDC `client_id` and token-endpoint URL are **captured from the app's own
-  token requests** (and persisted over retained MQTT), so the direct refresh
-  fallback always targets the IDP that minted your refresh_token. A US
-  refresh_token posted to the CA IDP (or vice versa) fails
-  `invalid_client`/`invalid_grant`, which previously caused needless re-login
-  and reboot escalation.
+  token requests** and published with the tokens on `vw/token_relay`
+  (`idp_client_id`, `idp_token_url`). The relay itself no longer refreshes
+  tokens at VW's login server (switched off in v1.60.7): every token comes from the
+  app's own renewals, which the relay triggers by reopening the app and by
+  moving it to the next car.
 - `x-user-country` / `x-user-locale` API headers are derived from the
   `base_url` region (`CA`/`en-CA` vs `US`/`en-US`); mismatched headers get
   market-gating 403s from the middleware. Override manually with the
@@ -230,17 +278,20 @@ With those two set, the relay derives everything else per-region:
   variables if needed.
 - Auto-login (`vw_auto_login.py`) follows `vw_package` automatically.
 
-> **Note:** `x-app-uuid` is currently a fixed constant. If it turns out to be
-> flavour-specific, capture it from a US token request and report it.
+> **Note:** for its own API calls the relay sends the app's request headers
+> (`x-app-uuid`, `x-app-version`, `x-user-country`, `x-user-locale`, device
+> model and OS, `User-Agent`), captured from the app's traffic and shown on
+> `vw/app_headers`. The values built into the relay, and the three environment
+> variables above, only apply until the app's own headers have been captured.
 
 ## Troubleshooting
 
 - **"No tokens received"** — check that Frida server is running on the phone (`adb shell su -c "ps | grep frida"`), the VW app is logged in, and USB debugging is enabled.
 - **"Google Play Store keeps stopping" / "Google Play services keeps stopping", VW app stuck on its login screen (APatch)** — check for a Play Integrity Fix module left over from an earlier Magisk install: `adb shell su -c "ls /data/adb/modules"`. APatch still loads it, and its hooks can crash exactly the two processes it targets — Play Store (`com.android.vending`) and the Play Integrity process (`com.google.android.gms.unstable`) — a few milliseconds after they start. The VW app gets its integrity token from Play Store, so every login then fails. Confirm with `adb shell dumpsys dropbox | grep -c system_app_native_crash` (should stay at 0 new entries) and `adb logcat -b crash -d`. Fix: `adb shell su -c "touch /data/adb/modules/playintegrityfix/disable"`, delete `/data/adb/pif.prop`, reboot. Clearing GMS data does not help and signs the phone's Google account out of Play Store. A black screen right after choosing "Use password" in Play Store is not a crash: that password prompt is a secure window, which screenshots and the web remote cannot show.
-- **Tokens go stale after a few hours** — PIF fingerprint may have been revoked or expired. The add-on monitors this, but if `vw/pif_health` stays `critical`, check the PIF module configuration.
+- **Tokens go stale after a few hours** — on the reference setup (stock firmware + APatch) there is no PIF module and nothing that can be revoked; look at `vw/pipeline_health`, `vw/auto_paused` and the add-on log instead (is the app logged in, is Play Store signed in, did a module from an earlier Magisk install come back). On a Magisk + PIF setup the fingerprint may have been revoked or expired: if `vw/pif_health` stays `critical`, check the PIF module configuration.
 - **Remote start fails with "device pairing required"** — first-time remote start requires pairing the phone with VW's server. Use `vw/cmd/ui_remote_start` to trigger the pairing flow through the app UI.
 - **"Media Storage keeps stopping" dialog** — common on Moto G Pure. The relay auto-dismisses this, but if it persists, clear Media Storage data in Android settings.
 - **Screen stays locked after reboot** — the add-on unlocks the screen automatically (wake → dismiss-keyguard → swipe → home). If this fails, ensure the phone has no PIN/pattern lock set.
-- **SIGSEGV crash ~20s after Frida attach (Android 16)** — this is the ART GC crash caused by Java-level `.implementation` hooks. The v3.1 agent avoids this entirely with native SSL hooks. If you see this, ensure you're running v1.28.3+ of the add-on.
-- **`Module.findExportByName is not a function`** — frida-compile's bundler shadows Frida's `Module` global. Fixed in v1.28.3 by using `Process.enumerateModules()` instead.
-- **`Java is not defined` (Frida 17+)** — Frida 17 decoupled the Java bridge. The add-on uses `frida-compile` to bundle it automatically. If you see this error, the compiled agent isn't being loaded — check the build log.
+- **SIGSEGV crash ~20s after Frida attach (Android 16)** — this is the ART GC crash caused by Java-level `.implementation` hooks. The agent avoids this entirely with native SSL hooks. If you see this, ensure you're running v1.28.3+ of the add-on.
+- **`Module.findExportByName is not a function`** — fixed in v1.28.3: the agent looks up native exports via `Process.enumerateModules()`.
+- **`Java is not defined` (Frida 17+)** — the agent has not used Java since v1.59.4. If you see this error, the add-on did not find its agent file (`/opt/compiled_agent.js`) and fell back to the old script built into `vw_token_relay.py`, which needs the Java bridge; the log then says "Compiled agent not found". Rebuild the add-on.

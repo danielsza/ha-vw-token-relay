@@ -1,5 +1,26 @@
 # Remote Start (RST) — Dev Notes
 
+> **Status, December 2026.** The UI-driven remote start (approach 2 below) is
+> the only supported way: `vw/cmd/ui_remote_start` and
+> `vw/cmd/ui_remote_start_stop`, described in the [README](README.md#remote-start-icehybrid-vehicles).
+> **Do not send `vw/cmd/remote_start` or `vw/cmd/remote_start_stop` to a car:**
+> on the 2024 Atlas the POST to `/rst/v1` caused the car to lock up.
+>
+> Most of this file was written in August 2026 (v1.10.42) on the first relay
+> phone, a Moto G Pure (720x1600, Android 12). That phone is gone; the relay
+> now runs on a Moto G15 Power (1080x2400, Android 15). What has changed since:
+>
+> - The API flow moves the app to the car first, so that the app creates the
+>   captcha. Once the URLs carried the full vehicle UUID (v1.40.0), a dry run
+>   got through steps 1 to 4, and since v1.41.0 the POST carries only the
+>   `roToken`. The XTEA payload and the ECDSA signature described below are no
+>   longer sent: with them VW answered `PAIRING_ERROR_ON_REMOTE_START`.
+> - The UI flow was reworked several times (v1.19.x, v1.42.0 to v1.55.0). It
+>   finds its buttons in the screen's UI dump by resource id or text. The
+>   screen positions listed below are from the 720x1600 phone; a few of them
+>   are still in the code as a last fallback and have not been adapted to the
+>   current screen.
+
 ## Overview
 
 Remote start on the 2024 Atlas (ICE/MQB/ATC platform) requires an encrypted SPIN
@@ -13,7 +34,7 @@ payload sent via the ATC (Automotive Telematics Cloud) API. Unlike the ID. Buzz
 
 ## Two Approaches
 
-### 1. API-Only (partially working, captcha blocked)
+### 1. API-Only (not to be used)
 
 **Flow:**
 1. GET challenge → SHA-512(challenge + SPIN) → spinHash
@@ -28,7 +49,14 @@ approach cannot create the captcha — the app's React Native bridge calls
 `SpinService.createCaptcha()` which is a native Android method that sets up the
 server-side state. Without it, `/check` always returns 403.
 
-**Status:** Dead end for now. Steps 1-3 work perfectly; step 4 is blocked.
+**Status (August 2026):** Dead end for now. Steps 1-3 work perfectly; step 4 is blocked.
+
+**Later:** the relay moves the app to the car before step 1, so that the app
+creates the captcha. With that and the full vehicle UUID in the URLs a dry run
+completed steps 1 to 4 (v1.40.0), and the POST in step 5 was reduced to
+`{"roToken": …}` (v1.41.0), which is what the CarConnectivity connector sends.
+On the 2024 Atlas that POST caused the car to lock up, so the API path is not
+to be used. `vw/cmd/remote_start_dry` runs the steps up to `/check` without the POST.
 
 ### 2. UI-Driven (current approach)
 
@@ -39,20 +67,28 @@ app handle captcha creation internally.
 - `vw/cmd/ui_remote_start` — payload = vehicle_id
 - `vw/cmd/ui_remote_start_stop` — payload = vehicle_id
 
-**Implementation:** `_ui_remote_start_flow()` method:
-1. Wake screen
-2. Navigate to vehicle dashboard via `_switch_vehicle()`
-3. Dismiss system dialogs
-4. Tap "Remote start" button → bottom sheet
-5. Tap "Start" or "Stop"
-6. Handle device pairing if needed
-7. Enter SPIN if prompted
-8. Take screencap for debugging
+**Implementation (v1.61.14):** `_ui_remote_start_flow()`, which runs under a
+lock (a second request while one is running is answered with `blocked`) and
+switches maintenance mode on, so that the keepalive and the vehicle rotation
+leave the screen alone:
+1. Wake the screen, keep it on, dismiss the keyguard and system dialogs
+2. Force-stop the VW app and start it again (a running app keeps its old
+   scroll position and car)
+3. Check which car is shown and switch to the requested one if needed
+4. Find the "Remote start" button in the UI dump and tap it → bottom sheet
+5. Tap "Start" or "Stop" (`ui_remote_start_dry` stops before this)
+6. Accept the device pairing dialog if it appears, enter the S-PIN if asked;
+   a pairing form that asks for a phone number ends the run with `pairing_required`
+7. Read the text the app shows and take a screencap for debugging
 
-**Status:** Code deployed (v1.10.42). Not yet tested end-to-end because device
-pairing must be completed first.
+**Status:** in use (see the README). Reports on `vw/{vehicle_id}/remote_start`:
+`command_received`, `ui_start_initiated` / `ui_stop_initiated`, then
+`ui_start_completed` / `ui_stop_completed` with the text the app showed, or
+`error`, `pairing_required`, `failed`, `blocked`.
 
 ## XTEA Cipher Details
+
+*Not sent since v1.41.0 (see the status note at the top); kept as a record of the format.*
 
 - 64-bit blocks, 128-bit key, 32 rounds
 - Delta = 0x9E3779B9
@@ -64,6 +100,8 @@ pairing must be completed first.
   5. final_key = [encrypted_hi, encrypted_lo, 0, 0]
 
 ## Encrypted Payload Construction
+
+*Not sent since v1.41.0.*
 
 24 bytes (3 XTEA blocks):
 ```
@@ -78,18 +116,23 @@ ts[0] || ts[1] || hashedPinBytes(4) || ts[2] || captchaIndex(1) || captchaValue(
 
 ## ECDSA Signing
 
+*Not sent since v1.41.0.*
+
 - Signs: `pairingId.encode("utf-8") + encrypted_bytes`
-- Key stored in Android Keystore, accessed via Frida `_sign_with_keystore()`
+- Key stored in Android Keystore, accessed via Frida `_sign_with_keystore()`.
+  Since v1.59.4 the agent has no Java bridge and its `signWithKeystore` only
+  returns an error, so this step can no longer be run from the relay
 - rstSpinHash in payload = first 16 chars of SHA-512(SPIN) ONLY
 
 ## Device Pairing
 
 Required before remote start can work. Per-device, one-time setup.
 
-**Pairing data (Atlas):**
-- pairingId: 00000000-0000-0000-0000-000000000000
-- pairingKeySeed: 0000000000000000
-- mobileAppId: 9b6b9d-35ae-41e3-be67-1b58bf5d49ca
+**Pairing data:** a pairing consists of a `pairingId`, a `pairingKeySeed` and a
+`mobileAppId`, issued per phone and car. `vw/cmd/get_pairing` publishes them on
+`vw/{vehicle_id}/pairing`, from the relay's cache (filled from the app's
+traffic) or, without a cached entry, from VW. (The values of the first phone's
+pairing that were listed here have been removed.)
 
 **UI Flow:**
 1. Tap "Remote start" → bottom sheet
@@ -98,10 +141,13 @@ Required before remote start can work. Per-device, one-time setup.
 4. Enter phone number → tap checkmark (submit)
 5. [Unknown — not yet completed]
 
-**Status:** Phone number was entered (555-555-0100) but form was never submitted.
-Need to redo pairing after app restart.
+**Status (August 2026, first phone):** the phone number was entered but the form
+was never submitted. Since v1.42.0 the UI flow taps "Accept" on the pairing
+dialog itself; when the app shows the form with the phone number, the relay
+reports `pairing_required` and the form has to be completed by hand (web
+remote). Clearing the VW app's data destroys an existing pairing.
 
-## VW App UI Elements (720x1600 phone)
+## VW App UI Elements (720x1600 phone, August 2026)
 
 ### Garage Screen
 - "Log out" button: [28,90][137,129] (clickable)
@@ -124,7 +170,7 @@ Need to redo pairing after app restart.
 - firstCommandTextView "Stop": [35,1377][349,1481]
 - secondCommandTextView "Start": [371,1377][685,1481]
 
-## Known Issues
+## Known Issues (Moto G Pure, August 2026)
 
 ### "Media Storage keeps stopping" Dialog
 - System crash dialog that appears randomly on Moto G Pure
@@ -158,9 +204,11 @@ Need to redo pairing after app restart.
 
 | Command | Payload | Description |
 |---------|---------|-------------|
-| remote_start | vehicle_id | API-driven RST (blocked by captcha) |
-| remote_start_stop | vehicle_id | API-driven RST stop |
+| remote_start | vehicle_id | API-driven RST. **Do not use on a car** |
+| remote_start_dry | vehicle_id | API steps up to `/check`, without the POST to `/rst` |
+| remote_start_stop | vehicle_id | API-driven RST stop. **Do not use on a car** |
 | ui_remote_start | vehicle_id | UI-driven RST via app buttons |
+| ui_remote_start_dry | vehicle_id | Opens the Remote start sheet, does not start |
 | ui_remote_start_stop | vehicle_id | UI-driven RST stop via app |
 | get_pairing | vehicle_id | Fetch pairing data |
 | screencap | (empty) | Take phone screenshot |
@@ -174,7 +222,7 @@ Need to redo pairing after app restart.
 | wake_app | (empty) | Wake VW app |
 | auto_login | (empty) | Full login flow |
 | get_tokens | (empty) | Publish current tokens |
-| clear_data | (empty) | Clear app data |
+| clear_data | (empty) | Clear app data. **Destroys the vehicle pairings; do not use on a working setup** |
 
 ## Version History (RST-related)
 
@@ -183,10 +231,14 @@ Need to redo pairing after app restart.
 - **v1.10.40** — Fix su -c in all MQTT tap handlers; exact text match preference
 - **v1.10.x** — XTEA cipher, ATC session flow, encrypted payload construction
 
-## Next Steps
+## Next Steps (as of August 2026)
 
-1. Complete device pairing (submit form with phone number)
-2. Test `ui_remote_start` end-to-end
-3. Capture API traffic during successful UI-driven remote start
-4. Determine if captcha can be extracted from traffic for API-only approach
-5. Build HA automation for one-tap remote start
+Covered by later versions: the UI flow (lock against parallel runs v1.19.1,
+"Accept" dialog v1.42.0, acknowledgement on MQTT v1.48.0, choosing the right
+car v1.52.2 and v1.55.0), and Home Assistant scripts that send the two `ui_`
+commands.
+
+Still open, and not being worked on:
+
+1. Capture API traffic during a successful UI-driven remote start
+2. Determine if the captcha can be extracted from traffic for an API-only approach
