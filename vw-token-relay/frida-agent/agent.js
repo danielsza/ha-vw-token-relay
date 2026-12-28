@@ -24,7 +24,14 @@ function findAllNativeExports(name) {
     return matches;
 }
 
-// ── VW Token Relay — Frida Agent v3.5 (Multi-Module Native SSL Hooks) ──
+// ── VW Token Relay — Frida Agent v3.6 (Multi-SSL + GMS Conscrypt JNI Hooks) ──
+//
+// Changes from v3.5:
+//   - Intercept GMS dynamic Conscrypt (libconscrypt_gmscore_jni.so), which
+//     statically links BoringSSL without exporting SSL_write/SSL_read.
+//     Hooks JNI_OnLoad -> JNIEnv::RegisterNatives (pure C/JNI vtable pointers,
+//     no frida-java-bridge, 100% GC-safe) to attach to NativeCrypto's
+//     setApplicationProtocols, SSL_write/SSL_read, and ENGINE_SSL_write/read_*.
 //
 // Changes from v3.4:
 //   - Hook ALL loaded modules exporting BoringSSL SSL_* symbols (not just
@@ -126,6 +133,8 @@ var _alpnCtxForced = false;      // per-CTX ALPN hook fired at least once
 var _hookedAddrs = {};           // addr.toString() -> symbol name
 var _hookedModules = {};         // module.path -> [symbol, ...]
 var _dlopenHooked = false;
+var _registerNativesHooked = false;
+var _conscryptJniHooked = {};    // methodName -> true
 
 // ── Diagnostic counters (cumulative since agent boot) ──
 // Used by rehook()/getStats() so Python keepalive can determine
@@ -250,139 +259,267 @@ function attachAlpnHook(mod, addr, isCtx) {
     }
 }
 
+// ── Shared HTTP/1.x request/response parsers (used by both BoringSSL and GMS Conscrypt hooks) ──
+function handleSslWriteBuffer(key, bufPtr, num) {
+    _diag.sslWriteCalls++;
+    if (num < 16 || num > 65536) {
+        _diag.sslWriteSkipped++;
+        return;
+    }
+    try {
+        var data = bufPtr.readUtf8String(num);
+        if (!data) {
+            _diag.sslWriteSkipped++;
+            return;
+        }
+
+        // Quick check: is this an HTTP/1.x request line?
+        var firstByte = data.charCodeAt(0);
+        if (firstByte < 0x41 || firstByte > 0x5A) {
+            // Not an uppercase ASCII letter.
+            // If a POST was just sent on this SSL* without its body
+            // (OkHttp can flush headers and body in two SSL_write calls),
+            // attach the body chunk to the tracked request.
+            var pendingConn = conns[key];
+            if (pendingConn && pendingConn.method === 'POST' && !pendingConn.reqBody && num <= 16384 && firstByte >= 0x20 && firstByte <= 0x7E) {
+                pendingConn.reqBody = data;
+                return;
+            }
+            // HTTP/2 binary frames start with length (0x00-0xFF) + type;
+            // common frame types: DATA=0x00, HEADERS=0x01, SETTINGS=0x04.
+            if (num >= 9 && (firstByte === 0x00 || firstByte === 0x01 ||
+                             firstByte === 0x04 || firstByte === 0x08)) {
+                _diag.h2Detected++;
+            }
+            _diag.sslWriteSkipped++;
+            return;
+        }
+        var nlPos = data.indexOf('\r\n');
+        if (nlPos < 10 || nlPos > 2048) {
+            var pendingConn2 = conns[key];
+            if (pendingConn2 && pendingConn2.method === 'POST' && !pendingConn2.reqBody && num <= 16384) {
+                pendingConn2.reqBody = data;
+                return;
+            }
+            _diag.sslWriteSkipped++;
+            return;
+        }
+
+        var reqLine = data.substring(0, nlPos);
+        var reqMatch = reqLine.match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) ([^\s]+) HTTP\/1\.[01]$/);
+        if (!reqMatch) {
+            var pendingConn3 = conns[key];
+            if (pendingConn3 && pendingConn3.method === 'POST' && !pendingConn3.reqBody && num <= 16384) {
+                pendingConn3.reqBody = data;
+                return;
+            }
+            _diag.sslWriteSkipped++;
+            return;
+        }
+
+        _diag.sslWriteParsed++;
+        var method = reqMatch[1];
+        var path = reqMatch[2];
+
+        // Extract Host header (case-insensitive)
+        var hostMatch = data.match(/\r\nHost:\s*([^\r\n]+)/i);
+        var host = hostMatch ? hostMatch[1].trim() : 'unknown';
+        var url = 'https://' + host + path;
+
+        // ── Authorization header (case-insensitive) ──
+        var authMatch = data.match(/\r\nAuthorization:\s*Bearer\s+([^\r\n]+)/i);
+        if (authMatch && authMatch[1].length > 50) {
+            send({ type: 'auth_header', url: url, token: authMatch[1].trim() });
+            _authCount++;
+        }
+
+        // ── idToken in URL ──
+        if (path.indexOf('idToken=') !== -1) {
+            send({ type: 'id_token_url', url: url });
+        }
+
+        // ── Capture VW app headers for relay mirroring ──
+        if (isApiPath(path)) {
+            var hdrSection = data.split('\r\n\r\n')[0];
+            // Skip request line (first line) — headers start after it
+            var firstCrLf = hdrSection.indexOf('\r\n');
+            if (firstCrLf !== -1) {
+                captureAppHeaders(hdrSection.substring(firstCrLf + 2));
+            }
+        }
+
+        // ── Track OIDC requests for diagnostics ──
+        if (path.indexOf('/oidc/') !== -1) {
+            // Extract ALL request headers for OIDC calls (identity mismatch diag)
+            var hdrBlock = data.split('\r\n\r\n')[0];
+            send({ type: 'hook_debug', msg: 'oidc_request', method: method, url: url, headers: hdrBlock });
+        }
+
+        // ── Extract POST body ──
+        var reqBody = null;
+        if (method === 'POST') {
+            var bodyStart = data.indexOf('\r\n\r\n');
+            if (bodyStart !== -1 && bodyStart + 4 < data.length) {
+                reqBody = data.substring(bodyStart + 4);
+            }
+        }
+
+        // Store for response correlation
+        conns[key] = {
+            url: url,
+            host: host,
+            method: method,
+            path: path,
+            reqBody: reqBody,
+            // Response accumulation
+            respRaw: '',
+            headersParsed: false,
+            contentLength: -1,
+            isChunked: false,
+            isGzip: false,
+            bodyStart: -1,
+            statusCode: 0,
+            // Raw byte tracking for gzip support
+            rawBytesTotal: 0,
+            rawBodyChunks: null,  // lazy init when isGzip
+        };
+    } catch (e) {
+        _diag.sslWriteError++;
+    }
+}
+
+function handleSslReadBuffer(key, bufPtr, bytesRead) {
+    if (bytesRead <= 0) return;
+
+    _diag.sslReadCalls++;
+    var conn = conns[key];
+
+    // If no tracked request for this connection, check for HTTP response start
+    if (!conn) {
+        try {
+            // Peek at the first few bytes
+            var peek = bufPtr.readUtf8String(Math.min(bytesRead, 20));
+            if (peek && peek.indexOf('HTTP/1.') === 0) {
+                // Untracked response — create minimal entry
+                conn = {
+                    url: 'unknown', host: 'unknown', method: '?',
+                    path: '?', reqBody: null, respRaw: '',
+                    headersParsed: false, contentLength: -1,
+                    isChunked: false, isGzip: false, bodyStart: -1, statusCode: 0,
+                    rawBytesTotal: 0, rawBodyChunks: null,
+                };
+                conns[key] = conn;
+                _diag.sslReadUntracked++;
+            } else {
+                return;
+            }
+        } catch (e) {
+            _diag.sslReadError++;
+            return;
+        }
+    } else {
+        _diag.sslReadTracked++;
+    }
+
+    // Track total raw bytes received (not corrupted by UTF-8 decoding)
+    conn.rawBytesTotal += bytesRead;
+
+    try {
+        var chunk = bufPtr.readUtf8String(bytesRead);
+        if (!chunk) return;
+        conn.respRaw += chunk;
+    } catch (e) {
+        // Binary data — if gzip, we can't easily parse as string
+        _diag.sslReadError++;
+        // Still need header parsing, so return if headers not yet parsed
+        if (!conn.headersParsed) return;
+    }
+
+    // Store raw byte chunks for potential gzip decompression.
+    // Before headers are parsed, we must store all chunks because we
+    // do not yet know if the response is gzip. After headers, only
+    // store if isGzip to save memory on non-gzip responses.
+    if (!conn.headersParsed || conn.isGzip) {
+        if (!conn.rawBodyChunks) conn.rawBodyChunks = [];
+        try {
+            var rawCopy = Memory.alloc(bytesRead);
+            Memory.copy(rawCopy, bufPtr, bytesRead);
+            conn.rawBodyChunks.push({ ptr: rawCopy, len: bytesRead });
+        } catch (e) { /* non-critical */ }
+    }
+
+    // Parse headers if we haven't yet
+    if (!conn.headersParsed) {
+        var hdrEnd = conn.respRaw.indexOf('\r\n\r\n');
+        if (hdrEnd === -1) return; // need more data for headers
+
+        conn.headersParsed = true;
+        conn.bodyStart = hdrEnd + 4;
+
+        var hdrStr = conn.respRaw.substring(0, hdrEnd);
+
+        // Status code
+        var stMatch = hdrStr.match(/^HTTP\/1\.[01] (\d+)/);
+        conn.statusCode = stMatch ? parseInt(stMatch[1]) : 0;
+
+        // Content-Length
+        var clMatch = hdrStr.match(/\r\nContent-Length:\s*(\d+)/i);
+        conn.contentLength = clMatch ? parseInt(clMatch[1]) : -1;
+
+        // Transfer-Encoding / Content-Encoding
+        conn.isChunked = /\r\nTransfer-Encoding:\s*chunked/i.test(hdrStr);
+        conn.isGzip = /\r\nContent-Encoding:\s*gzip/i.test(hdrStr);
+    }
+
+    // Free raw chunks for non-gzip responses (save memory)
+    if (conn.headersParsed && !conn.isGzip && conn.rawBodyChunks) {
+        conn.rawBodyChunks = null;
+    }
+
+    // Check if response body is complete
+    // Use raw byte count for gzip (string length != byte count for binary data)
+    var bodyBytes = conn.isGzip
+        ? (conn.rawBytesTotal - conn.bodyStart)
+        : (conn.respRaw.length - conn.bodyStart);
+
+    var complete = false;
+    if (conn.contentLength >= 0 && bodyBytes >= conn.contentLength) {
+        complete = true;
+    } else if (conn.isChunked) {
+        // For chunked: check raw byte stream for terminator
+        // Note: string check still works for non-gzip; for gzip
+        // we rely on content-length or safety cap
+        if (!conn.isGzip) {
+            var bodyStr = conn.respRaw.substring(conn.bodyStart);
+            if (bodyStr.indexOf('\r\n0\r\n') !== -1) {
+                complete = true;
+            }
+        } else {
+            // For gzip+chunked, use safety cap or raw length heuristic
+            if (bodyBytes > 0 && conn.rawBytesTotal > conn.bodyStart + 20) {
+                complete = true;  // gzip+chunked: process what we have
+            }
+        }
+    }
+    // Safety cap: don't accumulate more than 256KB
+    if (bodyBytes > 262144) {
+        complete = true;
+    }
+
+    if (complete) {
+        _diag.responsesCompleted++;
+        processCompleteResponse(conn);
+        delete conns[key];
+    }
+}
+
 function attachSslWriteHook(mod, addr) {
     var addrKey = addr.toString();
     if (_hookedAddrs[addrKey]) return false;
     try {
         Interceptor.attach(addr, {
             onEnter: function (args) {
-                _diag.sslWriteCalls++;
-                var num = args[2].toInt32();
-                if (num < 16 || num > 65536) {
-                    _diag.sslWriteSkipped++;
-                    return;
-                }
-                try {
-                    var data = args[1].readUtf8String(num);
-                    if (!data) {
-                        _diag.sslWriteSkipped++;
-                        return;
-                    }
-
-                    // Quick check: is this an HTTP/1.x request line?
-                    var firstByte = data.charCodeAt(0);
-                    var key = args[0].toString();
-                    if (firstByte < 0x41 || firstByte > 0x5A) {
-                        // Not an uppercase ASCII letter.
-                        // If a POST was just sent on this SSL* without its body
-                        // (OkHttp can flush headers and body in two SSL_write calls),
-                        // attach the body chunk to the tracked request.
-                        var pendingConn = conns[key];
-                        if (pendingConn && pendingConn.method === 'POST' && !pendingConn.reqBody && num <= 16384 && firstByte >= 0x20 && firstByte <= 0x7E) {
-                            pendingConn.reqBody = data;
-                            return;
-                        }
-                        // HTTP/2 binary frames start with length (0x00-0xFF) + type;
-                        // common frame types: DATA=0x00, HEADERS=0x01, SETTINGS=0x04.
-                        if (num >= 9 && (firstByte === 0x00 || firstByte === 0x01 ||
-                                         firstByte === 0x04 || firstByte === 0x08)) {
-                            _diag.h2Detected++;
-                        }
-                        _diag.sslWriteSkipped++;
-                        return;
-                    }
-                    var nlPos = data.indexOf('\r\n');
-                    if (nlPos < 10 || nlPos > 2048) {
-                        var pendingConn2 = conns[key];
-                        if (pendingConn2 && pendingConn2.method === 'POST' && !pendingConn2.reqBody && num <= 16384) {
-                            pendingConn2.reqBody = data;
-                            return;
-                        }
-                        _diag.sslWriteSkipped++;
-                        return;
-                    }
-
-                    var reqLine = data.substring(0, nlPos);
-                    var reqMatch = reqLine.match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) ([^\s]+) HTTP\/1\.[01]$/);
-                    if (!reqMatch) {
-                        var pendingConn3 = conns[key];
-                        if (pendingConn3 && pendingConn3.method === 'POST' && !pendingConn3.reqBody && num <= 16384) {
-                            pendingConn3.reqBody = data;
-                            return;
-                        }
-                        _diag.sslWriteSkipped++;
-                        return;
-                    }
-
-                    _diag.sslWriteParsed++;
-                    var method = reqMatch[1];
-                    var path = reqMatch[2];
-
-                    // Extract Host header (case-insensitive)
-                    var hostMatch = data.match(/\r\nHost:\s*([^\r\n]+)/i);
-                    var host = hostMatch ? hostMatch[1].trim() : 'unknown';
-                    var url = 'https://' + host + path;
-
-                    // ── Authorization header (case-insensitive) ──
-                    var authMatch = data.match(/\r\nAuthorization:\s*Bearer\s+([^\r\n]+)/i);
-                    if (authMatch && authMatch[1].length > 50) {
-                        send({ type: 'auth_header', url: url, token: authMatch[1].trim() });
-                        _authCount++;
-                    }
-
-                    // ── idToken in URL ──
-                    if (path.indexOf('idToken=') !== -1) {
-                        send({ type: 'id_token_url', url: url });
-                    }
-
-                    // ── Capture VW app headers for relay mirroring ──
-                    if (isApiPath(path)) {
-                        var hdrSection = data.split('\r\n\r\n')[0];
-                        // Skip request line (first line) — headers start after it
-                        var firstCrLf = hdrSection.indexOf('\r\n');
-                        if (firstCrLf !== -1) {
-                            captureAppHeaders(hdrSection.substring(firstCrLf + 2));
-                        }
-                    }
-
-                    // ── Track OIDC requests for diagnostics ──
-                    if (path.indexOf('/oidc/') !== -1) {
-                        // Extract ALL request headers for OIDC calls (identity mismatch diag)
-                        var hdrBlock = data.split('\r\n\r\n')[0];
-                        send({ type: 'hook_debug', msg: 'oidc_request', method: method, url: url, headers: hdrBlock });
-                    }
-
-                    // ── Extract POST body ──
-                    var reqBody = null;
-                    if (method === 'POST') {
-                        var bodyStart = data.indexOf('\r\n\r\n');
-                        if (bodyStart !== -1 && bodyStart + 4 < data.length) {
-                            reqBody = data.substring(bodyStart + 4);
-                        }
-                    }
-
-                    // Store for response correlation
-                    conns[key] = {
-                        url: url,
-                        host: host,
-                        method: method,
-                        path: path,
-                        reqBody: reqBody,
-                        // Response accumulation
-                        respRaw: '',
-                        headersParsed: false,
-                        contentLength: -1,
-                        isChunked: false,
-                        isGzip: false,
-                        bodyStart: -1,
-                        statusCode: 0,
-                        // Raw byte tracking for gzip support
-                        rawBytesTotal: 0,
-                        rawBodyChunks: null,  // lazy init when isGzip
-                    };
-                } catch (e) {
-                    _diag.sslWriteError++;
-                }
+                handleSslWriteBuffer(args[0].toString(), args[1], args[2].toInt32());
             }
         });
         _hookedAddrs[addrKey] = 'SSL_write';
@@ -406,128 +543,7 @@ function attachSslReadHook(mod, addr) {
             onLeave: function (retval) {
                 var bytesRead = retval.toInt32();
                 if (bytesRead <= 0) return;
-
-                _diag.sslReadCalls++;
-                var key = this._ssl.toString();
-                var conn = conns[key];
-
-                // If no tracked request for this connection, check for HTTP response start
-                if (!conn) {
-                    try {
-                        // Peek at the first few bytes
-                        var peek = this._buf.readUtf8String(Math.min(bytesRead, 20));
-                        if (peek && peek.indexOf('HTTP/1.') === 0) {
-                            // Untracked response — create minimal entry
-                            conn = {
-                                url: 'unknown', host: 'unknown', method: '?',
-                                path: '?', reqBody: null, respRaw: '',
-                                headersParsed: false, contentLength: -1,
-                                isChunked: false, isGzip: false, bodyStart: -1, statusCode: 0,
-                                rawBytesTotal: 0, rawBodyChunks: null,
-                            };
-                            conns[key] = conn;
-                            _diag.sslReadUntracked++;
-                        } else {
-                            return;
-                        }
-                    } catch (e) {
-                        _diag.sslReadError++;
-                        return;
-                    }
-                } else {
-                    _diag.sslReadTracked++;
-                }
-
-                // Track total raw bytes received (not corrupted by UTF-8 decoding)
-                conn.rawBytesTotal += bytesRead;
-
-                try {
-                    var chunk = this._buf.readUtf8String(bytesRead);
-                    if (!chunk) return;
-                    conn.respRaw += chunk;
-                } catch (e) {
-                    // Binary data — if gzip, we can't easily parse as string
-                    _diag.sslReadError++;
-                    // Still need header parsing, so return if headers not yet parsed
-                    if (!conn.headersParsed) return;
-                }
-
-                // Store raw byte chunks for potential gzip decompression.
-                // Before headers are parsed, we must store all chunks because we
-                // do not yet know if the response is gzip. After headers, only
-                // store if isGzip to save memory on non-gzip responses.
-                if (!conn.headersParsed || conn.isGzip) {
-                    if (!conn.rawBodyChunks) conn.rawBodyChunks = [];
-                    try {
-                        var rawCopy = Memory.alloc(bytesRead);
-                        Memory.copy(rawCopy, this._buf, bytesRead);
-                        conn.rawBodyChunks.push({ ptr: rawCopy, len: bytesRead });
-                    } catch (e) { /* non-critical */ }
-                }
-
-                // Parse headers if we haven't yet
-                if (!conn.headersParsed) {
-                    var hdrEnd = conn.respRaw.indexOf('\r\n\r\n');
-                    if (hdrEnd === -1) return; // need more data for headers
-
-                    conn.headersParsed = true;
-                    conn.bodyStart = hdrEnd + 4;
-
-                    var hdrStr = conn.respRaw.substring(0, hdrEnd);
-
-                    // Status code
-                    var stMatch = hdrStr.match(/^HTTP\/1\.[01] (\d+)/);
-                    conn.statusCode = stMatch ? parseInt(stMatch[1]) : 0;
-
-                    // Content-Length
-                    var clMatch = hdrStr.match(/\r\nContent-Length:\s*(\d+)/i);
-                    conn.contentLength = clMatch ? parseInt(clMatch[1]) : -1;
-
-                    // Transfer-Encoding / Content-Encoding
-                    conn.isChunked = /\r\nTransfer-Encoding:\s*chunked/i.test(hdrStr);
-                    conn.isGzip = /\r\nContent-Encoding:\s*gzip/i.test(hdrStr);
-                }
-
-                // Free raw chunks for non-gzip responses (save memory)
-                if (conn.headersParsed && !conn.isGzip && conn.rawBodyChunks) {
-                    conn.rawBodyChunks = null;
-                }
-
-                // Check if response body is complete
-                // Use raw byte count for gzip (string length != byte count for binary data)
-                var bodyBytes = conn.isGzip
-                    ? (conn.rawBytesTotal - conn.bodyStart)
-                    : (conn.respRaw.length - conn.bodyStart);
-
-                var complete = false;
-                if (conn.contentLength >= 0 && bodyBytes >= conn.contentLength) {
-                    complete = true;
-                } else if (conn.isChunked) {
-                    // For chunked: check raw byte stream for terminator
-                    // Note: string check still works for non-gzip; for gzip
-                    // we rely on content-length or safety cap
-                    if (!conn.isGzip) {
-                        var bodyStr = conn.respRaw.substring(conn.bodyStart);
-                        if (bodyStr.indexOf('\r\n0\r\n') !== -1) {
-                            complete = true;
-                        }
-                    } else {
-                        // For gzip+chunked, use safety cap or raw length heuristic
-                        if (bodyBytes > 0 && conn.rawBytesTotal > conn.bodyStart + 20) {
-                            complete = true;  // gzip+chunked: process what we have
-                        }
-                    }
-                }
-                // Safety cap: don't accumulate more than 256KB
-                if (bodyBytes > 262144) {
-                    complete = true;
-                }
-
-                if (complete) {
-                    _diag.responsesCompleted++;
-                    processCompleteResponse(conn);
-                    delete conns[key];
-                }
+                handleSslReadBuffer(this._ssl.toString(), this._buf, bytesRead);
             }
         });
         _hookedAddrs[addrKey] = 'SSL_read';
@@ -536,6 +552,351 @@ function attachSslReadHook(mod, addr) {
     } catch (e) {
         send({ type: 'hook_error', error: 'Attach SSL_read in ' + (mod.path || mod.name) + ' failed: ' + e.toString() });
         return false;
+    }
+}
+
+// ── Pure-native JNI hooks for GMS Conscrypt (libconscrypt_gmscore_jni.so) ──
+// Google Play Services' ProviderInstaller loads libconscrypt_gmscore_jni.so
+// after startup and installs it as Security Provider #1. Its BoringSSL is
+// statically linked with hidden symbols (no SSL_write/SSL_read exports), so
+// we hook its JNI_OnLoad -> JNIEnv::RegisterNatives via standard JNI vtable
+// indices (171/176/200/208/215) — pure C, zero Java bridge, GC-safe.
+var _jniFns = null;
+
+function ensureJniHelpers(env) {
+    if (_jniFns) return _jniFns;
+    var vtable = env.readPointer();
+    var pSize = Process.pointerSize;
+    _jniFns = {
+        GetArrayLength:     new NativeFunction(vtable.add(171 * pSize).readPointer(), 'int',     ['pointer', 'pointer']),
+        NewByteArray:       new NativeFunction(vtable.add(176 * pSize).readPointer(), 'pointer', ['pointer', 'int']),
+        GetByteArrayRegion: new NativeFunction(vtable.add(200 * pSize).readPointer(), 'void',    ['pointer', 'pointer', 'int', 'int', 'pointer']),
+        SetByteArrayRegion: new NativeFunction(vtable.add(208 * pSize).readPointer(), 'void',    ['pointer', 'pointer', 'int', 'int', 'pointer']),
+        registerNativesPtr: vtable.add(215 * pSize).readPointer(),
+    };
+    return _jniFns;
+}
+
+function parseJniParams(sig) {
+    var params = [];
+    if (!sig || sig.charAt(0) !== '(') return params;
+    var i = 1;
+    while (i < sig.length && sig.charAt(i) !== ')') {
+        var prefix = '';
+        while (i < sig.length && sig.charAt(i) === '[') {
+            prefix += '[';
+            i++;
+        }
+        if (i >= sig.length) break;
+        var ch = sig.charAt(i);
+        if (ch === 'L') {
+            var semi = sig.indexOf(';', i);
+            if (semi === -1) break;
+            params.push(prefix + 'L');
+            i = semi + 1;
+        } else {
+            params.push(prefix + ch);
+            i++;
+        }
+    }
+    return params;
+}
+
+function attachConscryptJniMethod(mod, name, sig, fnPtr) {
+    var addrKey = fnPtr.toString();
+    if (_hookedAddrs[addrKey]) return false;
+    var params = parseJniParams(sig);
+    var modPath = mod.path || mod.name;
+
+    // 1. ALPN: setApplicationProtocols / SSL_set_alpn_protos / SSL_CTX_set_alpn_protos
+    if (name === 'setApplicationProtocols' || name === 'SSL_set_alpn_protos' || name === 'SSL_CTX_set_alpn_protos') {
+        var protoParamIdx = params.indexOf('[B');
+        if (protoParamIdx === -1) return false;
+        var protoArgIdx = 2 + protoParamIdx;
+        var isCtx = (name === 'SSL_CTX_set_alpn_protos');
+        try {
+            Interceptor.attach(fnPtr, {
+                onEnter: function (args) {
+                    if (isCtx) _diag.alpnCtxCalls++;
+                    else _diag.alpnPerSslCalls++;
+                    try {
+                        var env = args[0];
+                        var jni = ensureJniHelpers(env);
+                        var jarr = args[protoArgIdx];
+                        if (!jarr || jarr.isNull()) return;
+                        var len = jni.GetArrayLength(env, jarr);
+                        if (len <= 0 || len > 256) return;
+                        var tmp = Memory.alloc(len);
+                        jni.GetByteArrayRegion(env, jarr, 0, len, tmp);
+                        var arr = new Uint8Array(tmp.readByteArray(len));
+                        var hasH2 = false;
+                        for (var i = 0; i < arr.length - 2; i++) {
+                            if (arr[i] === 0x02 && arr[i + 1] === 0x68 && arr[i + 2] === 0x32) {
+                                hasH2 = true;
+                                break;
+                            }
+                        }
+                        if (hasH2) {
+                            var newJarr = jni.NewByteArray(env, 9);
+                            if (newJarr && !newJarr.isNull()) {
+                                var h11 = Memory.alloc(9);
+                                h11.writeByteArray([0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31]);
+                                jni.SetByteArrayRegion(env, newJarr, 0, 9, h11);
+                                args[protoArgIdx] = newJarr;
+                                if (isCtx) {
+                                    _alpnCtxForced = true;
+                                    _diag.alpnCtxH2Stripped++;
+                                } else {
+                                    _alpnForced = true;
+                                    _diag.alpnPerSslH2Stripped++;
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        send({ type: 'hook_error', error: 'Conscrypt JNI ALPN error: ' + e.toString() });
+                    }
+                }
+            });
+            _hookedAddrs[addrKey] = 'jni:' + name;
+            _conscryptJniHooked[name] = true;
+            recordHookedModule(modPath, 'jni:' + name);
+            return true;
+        } catch (e) {
+            send({ type: 'hook_error', error: 'Attach JNI ' + name + ' failed: ' + e.toString() });
+            return false;
+        }
+    }
+
+    // 2. Heap byte[] writes: SSL_write / ENGINE_SSL_write_heap
+    if (name === 'SSL_write' || name === 'ENGINE_SSL_write_heap') {
+        var bIdx = params.indexOf('[B');
+        if (bIdx === -1 || bIdx + 2 >= params.length) return false;
+        var bufArgIdx = 2 + bIdx;
+        var offArgIdx = bufArgIdx + 1;
+        var lenArgIdx = bufArgIdx + 2;
+        try {
+            Interceptor.attach(fnPtr, {
+                onEnter: function (args) {
+                    try {
+                        var env = args[0];
+                        var jni = ensureJniHelpers(env);
+                        var jarr = args[bufArgIdx];
+                        var off = args[offArgIdx].toInt32();
+                        var len = args[lenArgIdx].toInt32();
+                        if (!jarr || jarr.isNull() || off < 0 || len <= 0 || len > 65536) return;
+                        var tmp = Memory.alloc(len);
+                        jni.GetByteArrayRegion(env, jarr, off, len, tmp);
+                        handleSslWriteBuffer('gms:' + args[2].toString(), tmp, len);
+                    } catch (e) {
+                        _diag.sslWriteError++;
+                    }
+                }
+            });
+            _hookedAddrs[addrKey] = 'jni:' + name;
+            _conscryptJniHooked[name] = true;
+            recordHookedModule(modPath, 'jni:' + name);
+            return true;
+        } catch (e) {
+            send({ type: 'hook_error', error: 'Attach JNI ' + name + ' failed: ' + e.toString() });
+            return false;
+        }
+    }
+
+    // 3. Direct ByteBuffer write: ENGINE_SSL_write_direct (ssl, [holder], addr, len, ...)
+    if (name === 'ENGINE_SSL_write_direct') {
+        var secondJ = params.indexOf('J', 1);
+        if (secondJ === -1 || secondJ + 1 >= params.length) return false;
+        var addrArgIdx = 2 + secondJ;
+        var dLenArgIdx = addrArgIdx + 1;
+        try {
+            Interceptor.attach(fnPtr, {
+                onEnter: function (args) {
+                    try {
+                        var bufPtr = args[addrArgIdx];
+                        var len = args[dLenArgIdx].toInt32();
+                        if (!bufPtr || bufPtr.isNull() || len <= 0) return;
+                        handleSslWriteBuffer('gms:' + args[2].toString(), bufPtr, len);
+                    } catch (e) {
+                        _diag.sslWriteError++;
+                    }
+                }
+            });
+            _hookedAddrs[addrKey] = 'jni:' + name;
+            _conscryptJniHooked[name] = true;
+            recordHookedModule(modPath, 'jni:' + name);
+            return true;
+        } catch (e) {
+            send({ type: 'hook_error', error: 'Attach JNI ' + name + ' failed: ' + e.toString() });
+            return false;
+        }
+    }
+
+    // 4. Heap byte[] reads: SSL_read / ENGINE_SSL_read_heap
+    if (name === 'SSL_read' || name === 'ENGINE_SSL_read_heap') {
+        var rbIdx = params.indexOf('[B');
+        if (rbIdx === -1 || rbIdx + 2 >= params.length) return false;
+        var rBufArgIdx = 2 + rbIdx;
+        var rOffArgIdx = rBufArgIdx + 1;
+        try {
+            Interceptor.attach(fnPtr, {
+                onEnter: function (args) {
+                    this._env = args[0];
+                    this._sslKey = 'gms:' + args[2].toString();
+                    this._jarr = args[rBufArgIdx];
+                    this._off = args[rOffArgIdx].toInt32();
+                },
+                onLeave: function (retval) {
+                    var bytesRead = retval.toInt32();
+                    if (bytesRead <= 0 || bytesRead > 262144) return;
+                    if (!this._jarr || this._jarr.isNull() || this._off < 0) return;
+                    try {
+                        var jni = ensureJniHelpers(this._env);
+                        var tmp = Memory.alloc(bytesRead);
+                        jni.GetByteArrayRegion(this._env, this._jarr, this._off, bytesRead, tmp);
+                        handleSslReadBuffer(this._sslKey, tmp, bytesRead);
+                    } catch (e) {
+                        _diag.sslReadError++;
+                    }
+                }
+            });
+            _hookedAddrs[addrKey] = 'jni:' + name;
+            _conscryptJniHooked[name] = true;
+            recordHookedModule(modPath, 'jni:' + name);
+            return true;
+        } catch (e) {
+            send({ type: 'hook_error', error: 'Attach JNI ' + name + ' failed: ' + e.toString() });
+            return false;
+        }
+    }
+
+    // 5. Direct ByteBuffer read: ENGINE_SSL_read_direct (ssl, [holder], addr, len, ...)
+    if (name === 'ENGINE_SSL_read_direct') {
+        var rSecondJ = params.indexOf('J', 1);
+        if (rSecondJ === -1) return false;
+        var rAddrArgIdx = 2 + rSecondJ;
+        try {
+            Interceptor.attach(fnPtr, {
+                onEnter: function (args) {
+                    this._sslKey = 'gms:' + args[2].toString();
+                    this._bufPtr = args[rAddrArgIdx];
+                },
+                onLeave: function (retval) {
+                    var bytesRead = retval.toInt32();
+                    if (bytesRead <= 0 || !this._bufPtr || this._bufPtr.isNull()) return;
+                    handleSslReadBuffer(this._sslKey, this._bufPtr, bytesRead);
+                }
+            });
+            _hookedAddrs[addrKey] = 'jni:' + name;
+            _conscryptJniHooked[name] = true;
+            recordHookedModule(modPath, 'jni:' + name);
+            return true;
+        } catch (e) {
+            send({ type: 'hook_error', error: 'Attach JNI ' + name + ' failed: ' + e.toString() });
+            return false;
+        }
+    }
+
+    return false;
+}
+
+function hookRegisterNativesFromEnv(env) {
+    if (_registerNativesHooked || !env || env.isNull()) return;
+    try {
+        var jni = ensureJniHelpers(env);
+        var rnPtr = jni.registerNativesPtr;
+        var addrKey = rnPtr.toString();
+        if (_hookedAddrs[addrKey]) {
+            _registerNativesHooked = true;
+            return;
+        }
+        Interceptor.attach(rnPtr, {
+            onEnter: function (args) {
+                try {
+                    var methodsPtr = args[2];
+                    var nMethods = args[3].toInt32();
+                    if (!methodsPtr || methodsPtr.isNull() || nMethods <= 0 || nMethods > 2000) return;
+
+                    // Quick check on first method pointer to see if this registration belongs to a conscrypt module
+                    var pSize = Process.pointerSize;
+                    var firstFn = methodsPtr.add(2 * pSize).readPointer();
+                    var ownerMod = Process.findModuleByAddress(firstFn);
+                    if (!ownerMod) return;
+                    var ownerPath = ownerMod.path || ownerMod.name || '';
+                    if (!/conscrypt/i.test(ownerPath)) return;
+
+                    var hookedHere = [];
+                    var skippedInteresting = [];
+                    for (var i = 0; i < nMethods; i++) {
+                        var entry = methodsPtr.add(i * 3 * pSize);
+                        var namePtr = entry.readPointer();
+                        var sigPtr = entry.add(pSize).readPointer();
+                        var fnPtr = entry.add(2 * pSize).readPointer();
+                        if (namePtr.isNull() || sigPtr.isNull() || fnPtr.isNull()) continue;
+                        var mName = namePtr.readCString();
+                        var mSig = sigPtr.readCString();
+                        if (attachConscryptJniMethod(ownerMod, mName, mSig, fnPtr)) {
+                            hookedHere.push(mName);
+                        } else if (/^(SSL_write|SSL_read|ENGINE_SSL_(write|read)|setApplicationProtocols|SSL_.*alpn)/i.test(mName)) {
+                            skippedInteresting.push(mName + mSig);
+                        }
+                    }
+                    if (hookedHere.length > 0) {
+                        _hooksInstalled = true;
+                        send({
+                            type: 'status',
+                            msg: 'Hooked Conscrypt JNI methods in ' + ownerPath + ': [' + hookedHere.join(', ') + ']'
+                        });
+                    }
+                    if (skippedInteresting.length > 0) {
+                        send({
+                            type: 'status',
+                            msg: 'Conscrypt JNI methods not hooked (sig/type): ' + skippedInteresting.join(' ; ')
+                        });
+                    }
+                } catch (e) {
+                    send({ type: 'hook_error', error: 'RegisterNatives hook error: ' + e.toString() });
+                }
+            }
+        });
+        _hookedAddrs[addrKey] = 'JNIEnv::RegisterNatives';
+        _registerNativesHooked = true;
+        send({ type: 'status', msg: 'JNIEnv::RegisterNatives watcher active — will hook GMS Conscrypt NativeCrypto' });
+    } catch (e) {
+        send({ type: 'hook_error', error: 'Hook RegisterNatives failed: ' + e.toString() });
+    }
+}
+
+function hookConscryptJniOnLoad() {
+    var mods = Process.enumerateModules();
+    for (var i = 0; i < mods.length; i++) {
+        var mod = mods[i];
+        var p = mod.path || mod.name || '';
+        if (!/conscrypt.*jni/i.test(p)) continue;
+        try {
+            var onLoad = mod.findExportByName('JNI_OnLoad');
+            if (!onLoad) continue;
+            var addrKey = onLoad.toString();
+            if (_hookedAddrs[addrKey]) continue;
+            Interceptor.attach(onLoad, {
+                onEnter: function (args) {
+                    try {
+                        var vm = args[0];
+                        if (!vm || vm.isNull()) return;
+                        var vmVtable = vm.readPointer();
+                        var getEnvPtr = vmVtable.add(6 * Process.pointerSize).readPointer();
+                        var GetEnv = new NativeFunction(getEnvPtr, 'int', ['pointer', 'pointer', 'int']);
+                        var envOut = Memory.alloc(Process.pointerSize);
+                        if (GetEnv(vm, envOut, 0x00010006) === 0) {
+                            hookRegisterNativesFromEnv(envOut.readPointer());
+                        }
+                    } catch (e) {
+                        send({ type: 'hook_error', error: 'Conscrypt JNI_OnLoad hook error: ' + e.toString() });
+                    }
+                }
+            });
+            _hookedAddrs[addrKey] = 'JNI_OnLoad:' + p;
+            send({ type: 'status', msg: 'Hooked JNI_OnLoad in ' + p + ' — awaiting NativeCrypto registration' });
+        } catch (e) {}
     }
 }
 
@@ -578,6 +939,10 @@ function scanAndHookSslModules(trigger) {
             addNew(readMatches[m].module, 'SSL_read');
         }
     }
+
+    // Also attach to JNI_OnLoad on any GMS/bundled Conscrypt JNI library
+    // (whose BoringSSL is statically linked without exported SSL_write/SSL_read).
+    hookConscryptJniOnLoad();
 
     if (writeMatches.length > 0 && readMatches.length > 0) {
         _hooksInstalled = true;
@@ -943,7 +1308,7 @@ setInterval(function () {
 }, 120000);
 
 // ── Boot ──
-send({ type: 'status', msg: 'Agent v3.5 loaded — Multi-module Native SSL + dlopen + CTX ALPN hooks + header capture (GC-safe, no Java bridge)' });
+send({ type: 'status', msg: 'Agent v3.6 loaded — Multi-module Native SSL + GMS Conscrypt JNI + dlopen + CTX ALPN hooks (GC-safe, no Java bridge)' });
 installNativeHooks();
 
 // ── RPC exports ──
@@ -976,10 +1341,11 @@ rpc.exports = {
     hookStatus: function () {
         return JSON.stringify({
             hooked: _hooksInstalled,
-            approach: 'native_ssl_v3.5_multi_module',
+            approach: 'native_ssl_v3.6_gms_conscrypt',
             alpnForced: _alpnForced,
             alpnCtxForced: _alpnCtxForced,
             hookedModules: _hookedModules,
+            conscryptJniHooked: _conscryptJniHooked,
             sslModules: getSslModuleInventory(),
             stats: { auth: _authCount, tokenResp: _tokenRespCount, apiResp: _apiRespCount },
             diag: snapshotDiag(),
@@ -990,10 +1356,11 @@ rpc.exports = {
     getStats: function () {
         return JSON.stringify({
             hooksInstalled: _hooksInstalled,
-            approach: 'native_ssl_v3.5_multi_module',
+            approach: 'native_ssl_v3.6_gms_conscrypt',
             alpnForced: _alpnForced,
             alpnCtxForced: _alpnCtxForced,
             hookedModules: _hookedModules,
+            conscryptJniHooked: _conscryptJniHooked,
             sslModules: getSslModuleInventory(),
             stats: { auth: _authCount, tokenResp: _tokenRespCount, apiResp: _apiRespCount },
             diag: snapshotDiag(),

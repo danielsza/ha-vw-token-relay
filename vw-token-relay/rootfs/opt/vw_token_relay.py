@@ -10016,19 +10016,28 @@ img{{max-width:100%;height:auto}}</style></head>
                 log.debug("PROP_UNIFY: PIF not active — skipping mismatch check")
                 return None
 
-            # Read the active PIF config (AlwaysStrong/tricky_store custom.pif.prop
-            # takes precedence over generic /data/adb/pif.prop)
+            # Read the active PIF config (.prop or .json; AlwaysStrong/tricky_store
+            # custom.pif.* takes precedence over generic /data/adb/pif.*)
             pif_values = {}
             for pif_path in [
                 "/data/adb/tricky_store/custom.pif.prop",
+                "/data/adb/tricky_store/custom.pif.json",
                 "/data/adb/modules/tricky_store/custom.pif.prop",
+                "/data/adb/modules/tricky_store/custom.pif.json",
                 "/data/adb/tricky_store/pif.prop",
+                "/data/adb/tricky_store/pif.json",
                 "/data/adb/modules/tricky_store/pif.prop",
+                "/data/adb/modules/tricky_store/pif.json",
                 "/data/adb/pif.prop",
+                "/data/adb/pif.json",
                 "/data/adb/modules/playintegrityfix/custom.pif.prop",
+                "/data/adb/modules/playintegrityfix/custom.pif.json",
                 "/data/adb/modules/playintegrityfix/pif.prop",
+                "/data/adb/modules/playintegrityfix/pif.json",
                 "/data/adb/modules/playintegrityfork/custom.pif.prop",
+                "/data/adb/modules/playintegrityfork/custom.pif.json",
                 "/data/adb/modules/playintegrityfork/pif.prop",
+                "/data/adb/modules/playintegrityfork/pif.json",
             ]:
                 r = subprocess.run(
                     ["adb", "shell", "su", "-c",
@@ -10036,19 +10045,45 @@ img{{max-width:100%;height:auto}}</style></head>
                      f"cat /data/local/tmp/_pif_check.tmp && "
                      f"rm /data/local/tmp/_pif_check.tmp"],
                     capture_output=True, text=True, timeout=10)
-                if r.returncode == 0 and r.stdout.strip():
-                    for line in r.stdout.strip().splitlines():
-                        line = line.strip()
-                        if line.startswith("#") or "=" not in line:
-                            continue
-                        key, _, val = line.partition("=")
-                        pif_values[key.strip()] = val.strip()
-                    if pif_values.get("FINGERPRINT"):
-                        log.info("PROP_UNIFY: Found PIF config at %s", pif_path)
+                raw = r.stdout.strip() if r.returncode == 0 else ""
+                if raw:
+                    parsed = {}
+                    if pif_path.endswith(".json") or raw.startswith("{"):
+                        try:
+                            data = json.loads(raw)
+                            if isinstance(data, dict):
+                                parsed = {str(k).strip().upper(): str(v).strip()
+                                          for k, v in data.items() if v is not None}
+                        except Exception:
+                            pass
+                    if not parsed:
+                        for line in raw.splitlines():
+                            line = line.strip()
+                            if line.startswith("#") or "=" not in line:
+                                continue
+                            key, _, val = line.partition("=")
+                            parsed[key.strip().upper()] = val.strip()
+                    if parsed.get("FINGERPRINT"):
+                        pif_values = parsed
+                        log.info("PROP_UNIFY: Found PIF config at %s (MODEL=%s)",
+                                 pif_path, pif_values.get("MODEL", "?"))
                         break
 
             if not pif_values.get("FINGERPRINT"):
-                log.debug("PROP_UNIFY: No PIF fingerprint config found — no spoofing active")
+                # PIF module was detected as enabled, so log what config files
+                # actually exist on disk to aid diagnosis.
+                try:
+                    ls_r = subprocess.run(
+                        ["adb", "shell", "su", "-c",
+                         "ls -1 /data/adb/tricky_store /data/adb/modules/tricky_store "
+                         "/data/adb/modules/playintegrityfix /data/adb/modules/playintegrityfork "
+                         "2>/dev/null | head -n 60"],
+                        capture_output=True, text=True, timeout=5)
+                    listing = " | ".join(l.strip() for l in ls_r.stdout.splitlines() if l.strip())
+                    log.info("PROP_UNIFY: PIF active but no fingerprint config found in standard paths "
+                             "(files: %s)", listing or "none")
+                except Exception:
+                    log.info("PROP_UNIFY: PIF active but no fingerprint config found in standard paths")
                 return None
 
             # Parse PIF fingerprint to derive expected values
@@ -13808,7 +13843,7 @@ fi
                 elif mismatch and not mismatch.get("has_mismatch"):
                     log.info("STARTUP: Device identity props unified — no action needed")
                 else:
-                    log.info("STARTUP: No PIF active — prop_unify not needed")
+                    log.info("STARTUP: No PIF fingerprint config active — prop_unify not needed")
             except Exception as e:
                 log.warning("STARTUP: prop_unify check failed: %s", e)
         threading.Thread(target=_startup_prop_check, daemon=True).start()

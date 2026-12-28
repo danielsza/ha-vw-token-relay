@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy Frida agent (v3.5: multi-module native SSL hooks + dlopen watcher)
+# Copy Frida agent (v3.6: multi-module native SSL + GMS Conscrypt JNI hooks)
 # Java bridge removed due to SIGSEGV in art::FindFieldJNI on Android 16.
 # No frida-compile needed: agent has no npm imports.
 COPY frida-agent/agent.js /opt/compiled_agent.js

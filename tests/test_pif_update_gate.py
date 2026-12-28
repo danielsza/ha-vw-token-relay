@@ -251,6 +251,48 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("function scanAndHookSslModules", agent)
         self.assertIn("android_dlopen_ext", agent)
         self.assertIn("SSL_MODULES (5s):", agent)
+        self.assertIn("function hookConscryptJniOnLoad", agent)
+        self.assertIn("function hookRegisterNativesFromEnv", agent)
+        self.assertIn("ENGINE_SSL_write_direct", agent)
+        self.assertIn("setApplicationProtocols", agent)
+
+    def test_check_prop_mismatch_parses_json_pif_config(self):
+        tree = ast.parse(SRC.read_text(encoding="utf-8"))
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_check_prop_mismatch")
+        pif_json = json.dumps({
+            "FINGERPRINT": "google/bluejay/bluejay:13/TQ3A.230901.001/10750268:user/release-keys",
+            "MODEL": "Pixel 6a",
+            "DEVICE": "bluejay",
+            "BRAND": "google",
+            "MANUFACTURER": "Google",
+            "PRODUCT": "bluejay",
+        })
+
+        def fake_run(args, **kw):
+            cmd = args[-1]
+            if "/data/adb/tricky_store/custom.pif.json" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=pif_json, stderr="")
+            if "ro.product.model" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout="Pixel 4 XL\n", stderr="")
+            if "ro.build.fingerprint" in cmd:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout="google/coral/coral:13/TP1A.221005.002.B2/9382335:user/release-keys\n",
+                    stderr="",
+                )
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+
+        ns = {"subprocess": types.SimpleNamespace(run=fake_run),
+              "json": json,
+              "log": types.SimpleNamespace(info=lambda *a: None, debug=lambda *a: None,
+                                           warning=lambda *a: None, error=lambda *a: None)}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
+        relay = types.SimpleNamespace(_is_pif_active=lambda: True)
+        res = types.MethodType(ns["_check_prop_mismatch"], relay)()
+        self.assertTrue(res["has_mismatch"])
+        self.assertEqual(res["pif_model"], "Pixel 6a")
+        self.assertEqual(res["real_model"], "Pixel 4 XL")
 
 
 if __name__ == "__main__":
