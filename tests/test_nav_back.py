@@ -94,7 +94,7 @@ class NavBackTests(unittest.TestCase):
 
 BUZZ = "702b3cc5-0000-0000-0000-000000000000"
 ATLAS = "90bf07c5-0000-0000-0000-000000000000"
-BUZZ_VIN, ATLAS_VIN = "WVGBUZZ0000000001", "1V2ATLAS000000002"
+BUZZ_VIN, ATLAS_VIN = "WVGBUZZ0000000003", "1V2ATLAS000000002"
 GARAGE = (
     '<hierarchy>'
     '<node package="{vw}" resource-id="{vw}:id/vehicleNameTextView" '

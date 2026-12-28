@@ -171,7 +171,7 @@ this is the current known-good rebuild procedure.
   (`RENEW_PIF=1` / run autopif) and reboot; re-test SPIC.
 
 ### 5. Connectivity for the relay
-- Network ADB enabled: `adb tcpip 5555`, phone IP `<phone-ip>:5555`. The relay
+- Network ADB enabled: `adb tcpip 5555`, phone reachable at `<phone-ip>:5555`. The relay
   host must re-authorize its ADB key (phone was wiped) before the relay resumes.
 - Still to restore: sideload myVW (`com.vw.carnet.releaseca`) + 32-bit arm Frida
   server, re-pair ADB from the relay add-on, sign in Google, then verify VW login.

@@ -23,7 +23,7 @@ A rooted Android phone runs the official myVW app. Frida's native `Interceptor.a
   - [APatch](https://github.com/bmax121/APatch) for root (patches `boot.img` kernel — hides root at kernel level, no Zygisk/PIF needed). **Magisk is NOT recommended** — Zygisk is broken on some devices (confirmed broken on MediaTek Helio G37 / Android 15), and without Zygisk, PIF can't inject, so GMS detects root and PI drops to BASIC after the GMS attestation cache refreshes.
   - myVW app installed and logged in
   - USB debugging enabled
-  - Frida server on the phone in the same version as the Frida client inside the add-on: `frida-server-17.32.2-android-arm64` as of v1.61.16. The add-on compares the two at every start and, when they differ, downloads the matching arm64 server and pushes it to the phone itself
+  - Frida server on the phone in the same version as the Frida client inside the add-on: `frida-server-17.32.2-android-arm64` as of v1.61.17. The add-on compares the two at every start and, when they differ, downloads the matching arm64 server and pushes it to the phone itself
 - USB connection from phone to HA host
 - Mosquitto MQTT broker on HA
 
@@ -143,7 +143,6 @@ Add-on settings (Settings → Add-ons → VW Token Relay → Configuration):
 | `mqtt_port` | MQTT broker port (default: `1883`) |
 | `mqtt_user` | MQTT username |
 | `mqtt_pass` | MQTT password |
-| `mqtt_topic` | Not used: the relay always publishes under `vw/`, the tokens on `vw/token_relay` |
 | `vw_package` | VW app package name (default: `com.vw.carnet.releaseca` for Canada) |
 | `base_url` | VW API base URL |
 | `vw_username` | VW account email (for auto-login after app crash) |

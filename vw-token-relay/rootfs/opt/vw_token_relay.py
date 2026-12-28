@@ -2895,8 +2895,8 @@ img{{max-width:100%;height:auto}}</style></head>
         """Resolve an MQTT vehicle ID input to the correct full UUID.
 
         The SpinService URL requires the full 36-char vehicle UUID
-        (e.g. 90bf07c5-0000-0000-0000-000000000000), but MQTT triggers
-        may send a short prefix (90bf07c5) or a mismatched UUID.
+        (e.g. 1a2b3c4d-0000-0000-0000-000000000000), but MQTT triggers
+        may send a short prefix (1a2b3c4d) or a mismatched UUID.
 
         Resolution order:
           1. Exact match in self.vehicle_ids (Frida-captured full UUIDs)
@@ -7414,6 +7414,21 @@ img{{max-width:100%;height:auto}}</style></head>
         except Exception as e:
             log.error("RN_STORAGE: Failed: %s", e)
 
+    def _vehicle_search_words(self, *extra, vins=True):
+        """What the diagnostics look for in the app's files: the short ids
+        of the cars the app has listed, their VINs (unless vins=False), and
+        `extra`.  Only words of plain letters, digits, _ and - that start
+        with a letter or a digit are kept, because they go into a shell
+        command that runs as root on the phone."""
+        with self._lock:
+            words = {vid[:8] for vid in self.vehicle_ids}
+            if vins:
+                words |= set(getattr(self, "_vehicle_vins", {}).values())
+        words |= set(extra)
+        return sorted(w for w in words
+                      if isinstance(w, str)
+                      and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{1,39}", w))
+
     def _deep_data_explore(self):
         """Deep scan of VW app data directory to find vehicle selection storage.
         Checks DataStore, files/, cache/, and APK manifest intent filters."""
@@ -7446,8 +7461,10 @@ img{{max-width:100%;height:auto}}</style></head>
             log.info("DEEP_EXPLORE: files/ dir: %s", (r.stdout or "")[:1000])
 
             # Search for vehicle keywords in all files under files/
+            words = "\\|".join(self._vehicle_search_words(
+                "atlas", "selected_vehicle", "garage_order"))
             r = self._adb_su(
-                f"grep -rl '90bf07c5\\|702b3cc5\\|atlas\\|1V2XXXXXXXXXXXXXX\\|WVGXXXXXXXXXXXXXX\\|selected_vehicle\\|garage_order' "
+                f"grep -rl '{words}' "
                 f"/data/data/{pkg}/files/ 2>/dev/null | head -20")
             grep_hits = (r.stdout or "").strip()
             if grep_hits:
@@ -7462,8 +7479,10 @@ img{{max-width:100%;height:auto}}</style></head>
                 log.info("DEEP_EXPLORE: No vehicle keyword hits in files/")
 
             # 4. Check cache/ for vehicle data
+            words = "\\|".join(self._vehicle_search_words(
+                "atlas", "selected_vehicle", vins=False))
             r = self._adb_su(
-                f"grep -rl '90bf07c5\\|702b3cc5\\|atlas\\|selected_vehicle' "
+                f"grep -rl '{words}' "
                 f"/data/data/{pkg}/cache/ 2>/dev/null | head -10")
             cache_hits = (r.stdout or "").strip()
             if cache_hits:
@@ -8389,7 +8408,7 @@ img{{max-width:100%;height:auto}}</style></head>
 
         return cards, vins_found
 
-    # Atlas VIN prefix — first 3 chars of VIN 1V2XXXXXXXXXXXXXX
+    # Atlas VIN prefix — the first 3 characters of an Atlas's VIN
     _ATLAS_VIN_PREFIX = "1V2"
 
     def _tap_atlas_in_garage(self, xml, label_suffix=""):

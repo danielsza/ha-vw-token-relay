@@ -6,7 +6,6 @@ MQTT_HOST=$(jq -r '.mqtt_host' "$OPTIONS")
 MQTT_PORT=$(jq -r '.mqtt_port' "$OPTIONS")
 MQTT_USER=$(jq -r '.mqtt_user // empty' "$OPTIONS")
 MQTT_PASS=$(jq -r '.mqtt_pass // empty' "$OPTIONS")
-MQTT_TOPIC=$(jq -r '.mqtt_topic' "$OPTIONS")
 VW_PACKAGE=$(jq -r '.vw_package' "$OPTIONS")
 BASE_URL=$(jq -r '.base_url' "$OPTIONS")
 VW_USERNAME=$(jq -r '.vw_username // empty' "$OPTIONS")
@@ -88,7 +87,6 @@ echo "============================================="
 echo "  VW Token Relay — Starting"
 echo "============================================="
 echo "  MQTT: ${MQTT_HOST}:${MQTT_PORT}"
-echo "  Topic: ${MQTT_TOPIC}"
 echo "  VW Package: ${VW_PACKAGE}"
 echo "  Log Level: ${LOG_LEVEL}"
 echo "  Web Remote: :8099 (ingress)"
