@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import struct
 import subprocess
@@ -968,7 +969,7 @@ class VWTokenRelay:
         # Overrides the hardcoded VW_API_HEADERS defaults so the relay always
         # mirrors whatever headers the app sends (e.g. after an app update).
         self._app_headers = {}   # {header_name: value}
-        self._frida_headers_captured = False
+        self._frida_header_keys = set()
 
         # Pairing data (pairingId, pairingKeySeed, mobileAppId) per vehicle,
         # taken from the app's own pairing responses while the relay runs.
@@ -2196,11 +2197,10 @@ img{{max-width:100%;height:auto}}</style></head>
 
             if updates:
                 with self._lock:
-                    can_overwrite = (overwrite_seeded
-                                     and not getattr(self, "_frida_headers_captured", False))
+                    frida_keys = getattr(self, "_frida_header_keys", set())
                     # Only set fields not already captured by Frida
                     for k, v in updates.items():
-                        if can_overwrite or k not in self._app_headers:
+                        if k not in self._app_headers or (overwrite_seeded and k not in frida_keys):
                             self._app_headers[k] = v
                 log.info("DEVICE_HEADERS: %s from phone: %s",
                          "Refreshed" if overwrite_seeded else "Seeded",
@@ -10039,11 +10039,9 @@ img{{max-width:100%;height:auto}}</style></head>
                 "/data/adb/modules/playintegrityfork/pif.prop",
                 "/data/adb/modules/playintegrityfork/pif.json",
             ]:
+                read_cmd = f"cat {pif_path} 2>/dev/null"
                 r = subprocess.run(
-                    ["adb", "shell", "su", "-c",
-                     f"cp {pif_path} /data/local/tmp/_pif_check.tmp 2>/dev/null && "
-                     f"cat /data/local/tmp/_pif_check.tmp && "
-                     f"rm /data/local/tmp/_pif_check.tmp"],
+                    ["adb", "shell", f"su -c {shlex.quote(read_cmd)}"],
                     capture_output=True, text=True, timeout=10)
                 raw = r.stdout.strip() if r.returncode == 0 else ""
                 if raw:
@@ -10073,11 +10071,11 @@ img{{max-width:100%;height:auto}}</style></head>
                 # PIF module was detected as enabled, so log what config files
                 # actually exist on disk to aid diagnosis.
                 try:
+                    ls_cmd = ("ls -1 /data/adb/tricky_store /data/adb/modules/tricky_store "
+                              "/data/adb/modules/playintegrityfix /data/adb/modules/playintegrityfork "
+                              "2>/dev/null | head -n 60")
                     ls_r = subprocess.run(
-                        ["adb", "shell", "su", "-c",
-                         "ls -1 /data/adb/tricky_store /data/adb/modules/tricky_store "
-                         "/data/adb/modules/playintegrityfix /data/adb/modules/playintegrityfork "
-                         "2>/dev/null | head -n 60"],
+                        ["adb", "shell", f"su -c {shlex.quote(ls_cmd)}"],
                         capture_output=True, text=True, timeout=5)
                     listing = " | ".join(l.strip() for l in ls_r.stdout.splitlines() if l.strip())
                     log.info("PROP_UNIFY: PIF active but no fingerprint config found in standard paths "
@@ -10117,9 +10115,9 @@ img{{max-width:100%;height:auto}}</style></head>
                 "fingerprint": "ro.build.fingerprint",
             }
             for key, prop in prop_map.items():
+                prop_cmd = f"{root_path} resetprop {prop} 2>/dev/null || getprop {prop}"
                 r = subprocess.run(
-                    ["adb", "shell", "su", "-c",
-                     f"{root_path} resetprop {prop} 2>/dev/null || getprop {prop}"],
+                    ["adb", "shell", f"su -c {shlex.quote(prop_cmd)}"],
                     capture_output=True, text=True, timeout=5)
                 actual[key] = r.stdout.strip() if r.returncode == 0 else ""
 
@@ -10136,9 +10134,9 @@ img{{max-width:100%;height:auto}}</style></head>
                 "ro.system_ext.build.fingerprint",
             ]
             for fp_prop in fp_family:
+                fp_cmd = f"{root_path} resetprop {fp_prop} 2>/dev/null || getprop {fp_prop}"
                 r = subprocess.run(
-                    ["adb", "shell", "su", "-c",
-                     f"{root_path} resetprop {fp_prop} 2>/dev/null || getprop {fp_prop}"],
+                    ["adb", "shell", f"su -c {shlex.quote(fp_cmd)}"],
                     capture_output=True, text=True, timeout=5)
                 fp_actual = (r.stdout.strip()
                              if r.returncode == 0 else "")
@@ -10216,8 +10214,9 @@ img{{max-width:100%;height:auto}}</style></head>
             ]
             script_found = False
             for script_path in prop_unify_paths:
+                check_cmd = f"test -f {script_path} && echo EXISTS"
                 check = subprocess.run(
-                    ["adb", "shell", "su", "-c", f"test -f {script_path} && echo EXISTS"],
+                    ["adb", "shell", f"su -c {shlex.quote(check_cmd)}"],
                     capture_output=True, text=True, timeout=5)
                 if "EXISTS" in check.stdout:
                     script_found = True
@@ -10225,10 +10224,10 @@ img{{max-width:100%;height:auto}}</style></head>
                     # Run it with MODPATH set to the module directory and
                     # root tool bins in PATH (needed for resetprop on APatch)
                     mod_dir = script_path.rsplit("/", 1)[0]
+                    run_cmd = (f"PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH "
+                               f"MODPATH={mod_dir} sh {script_path} 2>&1")
                     r = subprocess.run(
-                        ["adb", "shell", "su", "-c",
-                         f"PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH "
-                         f"MODPATH={mod_dir} sh {script_path} 2>&1"],
+                        ["adb", "shell", f"su -c {shlex.quote(run_cmd)}"],
                         capture_output=True, text=True, timeout=30)
                     for line in r.stdout.splitlines():
                         log.info("PROP_UNIFY [script]: %s", line)
@@ -10281,7 +10280,7 @@ img{{max-width:100%;height:auto}}</style></head>
                     full_cmd = ("export PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH && "
                                 + " && ".join(resetprop_cmds))
                     r = subprocess.run(
-                        ["adb", "shell", "su", "-c", full_cmd],
+                        ["adb", "shell", f"su -c {shlex.quote(full_cmd)}"],
                         capture_output=True, text=True, timeout=30)
                     log.info("PROP_UNIFY [manual]: rc=%d stdout=%s",
                              r.returncode, r.stdout.strip()[:300])
@@ -10333,7 +10332,7 @@ img{{max-width:100%;height:auto}}</style></head>
                         full_cmd = ("export PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH && "
                                     + " && ".join(patch_cmds))
                         r2 = subprocess.run(
-                            ["adb", "shell", "su", "-c", full_cmd],
+                            ["adb", "shell", f"su -c {shlex.quote(full_cmd)}"],
                             capture_output=True, text=True, timeout=30)
                         log.info("PROP_UNIFY [patch]: rc=%d, fixed %d remaining props", r2.returncode, len(patch_cmds))
                         # Re-verify after patch
@@ -10436,21 +10435,23 @@ else
   log -t PropUnifyRelay "WARNING: Could not read PIF fingerprint from config"
 fi
 """
-            # Create service.d directory if needed, write the script
-            cmds = [
-                "mkdir -p /data/adb/service.d",
-                f"cat > {script_path} << 'BOOTEOF'\n{boot_script}BOOTEOF",
-                f"chmod 755 {script_path}",
-                f"chown root:root {script_path}",
-            ]
-            for cmd in cmds:
-                subprocess.run(
-                    ["adb", "shell", "su", "-c", cmd],
-                    capture_output=True, text=True, timeout=10)
+            # Create service.d directory and write the boot script via base64
+            # to avoid shell/heredoc quoting issues over adb shell su -c.
+            b64_script = base64.b64encode(boot_script.encode("utf-8")).decode("ascii")
+            install_cmd = (
+                f"mkdir -p /data/adb/service.d && "
+                f"echo {b64_script} | base64 -d > {script_path} && "
+                f"chmod 755 {script_path} && "
+                f"chown root:root {script_path}"
+            )
+            subprocess.run(
+                ["adb", "shell", f"su -c {shlex.quote(install_cmd)}"],
+                capture_output=True, text=True, timeout=10)
 
             # Verify
+            verify_cmd = f"test -x {script_path} && echo OK"
             r = subprocess.run(
-                ["adb", "shell", "su", "-c", f"test -x {script_path} && echo OK"],
+                ["adb", "shell", f"su -c {shlex.quote(verify_cmd)}"],
                 capture_output=True, text=True, timeout=5)
             if "OK" in r.stdout:
                 log.info("PROP_UNIFY: Boot script created at %s", script_path)
@@ -11047,7 +11048,7 @@ fi
                 with self._lock:
                     old = dict(self._app_headers)
                     self._app_headers.update(new_hdrs)
-                    self._frida_headers_captured = True
+                    self._frida_header_keys.update(new_hdrs.keys())
                 # Log changes (first capture or delta)
                 if not old:
                     log.info("APP_HEADERS: Captured from VW app: %s",

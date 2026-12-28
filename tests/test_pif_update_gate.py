@@ -8,6 +8,7 @@ Integrity process on every start.
 import ast
 import contextlib
 import json
+import shlex
 import types
 import unittest
 from datetime import datetime
@@ -65,7 +66,7 @@ def _relay(root="apatch", modules=None, script_rc=0):
         _run_prop_unify=lambda persist=True: None,
         _adb_check=lambda: True,
         _app_headers={},
-        _frida_headers_captured=False,
+        _frida_header_keys=set(),
         _lock=contextlib.nullcontext(),
         mqttc=types.SimpleNamespace(
             publish=lambda topic, payload=None, **kw: published.append((topic, payload))))
@@ -203,7 +204,7 @@ class DeviceHeadersRefreshTests(unittest.TestCase):
         relay = types.SimpleNamespace(
             _adb_check=lambda: True,
             _app_headers={},
-            _frida_headers_captured=False,
+            _frida_header_keys=set(),
             _lock=contextlib.nullcontext(),
             mqttc=types.SimpleNamespace(
                 publish=lambda topic, payload=None, **kw: published.append((topic, payload))))
@@ -212,13 +213,16 @@ class DeviceHeadersRefreshTests(unittest.TestCase):
         populate()
         self.assertEqual(relay._app_headers["x-app-device-model"], "Pixel 4 XL")
 
-        # After prop_unify changes ro.product.model, overwrite_seeded refreshes it
+        # Frida captured other headers (e.g. User-Agent) but NOT x-app-device-model:
+        # overwrite_seeded must still refresh x-app-device-model after prop_unify.
+        relay._app_headers["User-Agent"] = "okhttp/5.5.1"
+        relay._frida_header_keys.add("User-Agent")
         model[0] = "Pixel 6a"
         populate(overwrite_seeded=True)
         self.assertEqual(relay._app_headers["x-app-device-model"], "Pixel 6a")
 
-        # Once Frida has captured live app headers, ADB must not clobber them
-        relay._frida_headers_captured = True
+        # Once Frida has captured x-app-device-model directly, ADB must not clobber it
+        relay._frida_header_keys.add("x-app-device-model")
         model[0] = "Pixel 4 XL"
         populate(overwrite_seeded=True)
         self.assertEqual(relay._app_headers["x-app-device-model"], "Pixel 6a")
@@ -270,7 +274,11 @@ class ScriptTests(unittest.TestCase):
         })
 
         def fake_run(args, **kw):
-            cmd = args[-1]
+            # Must pass a single quoted su -c '...' arg to adb shell
+            self.assertEqual(args[:2], ["adb", "shell"])
+            self.assertEqual(len(args), 3)
+            self.assertTrue(args[2].startswith("su -c '"), args[2])
+            cmd = args[2]
             if "/data/adb/tricky_store/custom.pif.json" in cmd:
                 return types.SimpleNamespace(returncode=0, stdout=pif_json, stderr="")
             if "ro.product.model" in cmd:
@@ -284,7 +292,7 @@ class ScriptTests(unittest.TestCase):
             return types.SimpleNamespace(returncode=1, stdout="", stderr="")
 
         ns = {"subprocess": types.SimpleNamespace(run=fake_run),
-              "json": json,
+              "json": json, "shlex": shlex,
               "log": types.SimpleNamespace(info=lambda *a: None, debug=lambda *a: None,
                                            warning=lambda *a: None, error=lambda *a: None)}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
