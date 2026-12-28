@@ -968,6 +968,7 @@ class VWTokenRelay:
         # Overrides the hardcoded VW_API_HEADERS defaults so the relay always
         # mirrors whatever headers the app sends (e.g. after an app update).
         self._app_headers = {}   # {header_name: value}
+        self._frida_headers_captured = False
 
         # Pairing data (pairingId, pairingKeySeed, mobileAppId) per vehicle,
         # taken from the app's own pairing responses while the relay runs.
@@ -2147,13 +2148,15 @@ img{{max-width:100%;height:auto}}</style></head>
                     return self.global_token
         return None
 
-    def _populate_device_headers(self):
+    def _populate_device_headers(self, overwrite_seeded=False):
         """Read VW app version and device info from phone via ADB.
 
         Called once after Frida hooks are installed to seed _app_headers
         with the real device values before the VW app makes any API
         requests (which would let the Frida hook capture them directly).
-        Only populates fields that haven't already been captured.
+        Only populates fields that haven't already been captured, unless
+        overwrite_seeded=True (used after prop_unify updates ro.product.model)
+        and live Frida headers have not been captured yet.
         """
         try:
             if not self._adb_check():
@@ -2193,11 +2196,14 @@ img{{max-width:100%;height:auto}}</style></head>
 
             if updates:
                 with self._lock:
+                    can_overwrite = (overwrite_seeded
+                                     and not getattr(self, "_frida_headers_captured", False))
                     # Only set fields not already captured by Frida
                     for k, v in updates.items():
-                        if k not in self._app_headers:
+                        if can_overwrite or k not in self._app_headers:
                             self._app_headers[k] = v
-                log.info("DEVICE_HEADERS: Seeded from phone: %s",
+                log.info("DEVICE_HEADERS: %s from phone: %s",
+                         "Refreshed" if overwrite_seeded else "Seeded",
                          json.dumps(updates, indent=None))
                 # Publish to MQTT for visibility
                 if self.mqttc:
@@ -9866,6 +9872,8 @@ img{{max-width:100%;height:auto}}</style></head>
     # ── Root module state ────────────────────────────────────────────
     # Modules that update_pif.sh knows how to refresh.
     _PIF_MODULE_IDS = ("playintegrityfix", "playintegrityfork", "tricky_store")
+    # Standalone Zygisk providers used on APatch/KernelSU/Magisk setups.
+    _ZYGISK_MODULE_IDS = ("rezygisk", "zygisksu", "neozygisk")
 
     def _module_state(self, module_id):
         """Return 'enabled', 'disabled' or 'absent' for a root module.
@@ -9889,14 +9897,26 @@ img{{max-width:100%;height:auto}}</style></head>
             return "disabled"
         return "enabled"
 
+    def _has_enabled_zygisk(self):
+        """True when a standalone Zygisk provider module is installed and enabled.
+
+        Pure APatch phones hide root in the kernel with no Zygisk/PIF, but some
+        devices intentionally run APatch + ReZygisk + AlwaysStrong/PIF.
+        Checking for an enabled Zygisk provider distinguishes those intentional
+        stacks from leftover Magisk PIF modules on a pure APatch phone.
+        """
+        return any(self._module_state(m) == "enabled"
+                   for m in self._ZYGISK_MODULE_IDS)
+
     def _pif_update_applicable(self):
         """True when the PIF fingerprint updater has something to update.
 
-        That needs a Magisk/KernelSU phone with a PIF module installed and
-        enabled.  On APatch the phone uses its own identity: the updater must
-        not run there (see _update_pif).
+        True for Magisk/KernelSU with an enabled PIF/AlwaysStrong module, or
+        APatch when a Zygisk provider (e.g. ReZygisk) and a PIF/AlwaysStrong
+        module are both enabled.  On pure APatch (no Zygisk), the phone uses
+        its own identity and any leftover PIF module must not be updated.
         """
-        if self._detect_root_method() == "apatch":
+        if self._detect_root_method() == "apatch" and not self._has_enabled_zygisk():
             self._warn_leftover_pif_modules()
             return False
         return any(self._module_state(m) == "enabled"
@@ -9959,20 +9979,22 @@ img{{max-width:100%;height:auto}}</style></head>
     def _is_pif_active(self):
         """Check whether a PIF/Zygisk injection framework is actually active.
 
-        APatch hides root at kernel level — no Zygisk, no PIF module, so any
-        pif.prop on disk is a stale leftover and should be ignored. Returns
-        True only when Magisk+Zygisk (or KernelSU with PIF) is the root
-        method AND a PIF module is installed.
+        Pure APatch phones hide root at kernel level — no Zygisk, no PIF
+        module, so any pif.prop on disk is a stale leftover and should be
+        ignored.  Returns True when Magisk/KernelSU has an enabled PIF/TrickyStore
+        module, OR when APatch intentionally runs a Zygisk provider (e.g.
+        ReZygisk) alongside an enabled PIF/AlwaysStrong module.
         """
         root = self._detect_root_method()
-        if root == "apatch":
-            log.debug("PROP_UNIFY: APatch detected — PIF not active (kernel-level hiding)")
+        if root == "apatch" and not self._has_enabled_zygisk():
+            log.debug("PROP_UNIFY: APatch detected without Zygisk — PIF not active (kernel-level hiding)")
             return False
-        # For Magisk/KernelSU, check if a PIF module (or TrickyStore PIF) is
-        # actually installed — and enabled: a module with a disable/remove
-        # marker is not loaded, so its pif.prop is as stale as a missing one.
-        for module_id in ("playintegrityfix", "tricky_store"):
+        # Check if a PIF/AlwaysStrong module is installed and enabled: a module
+        # with a disable/remove marker is not loaded, so its pif.prop is stale.
+        for module_id in self._PIF_MODULE_IDS:
             if self._module_state(module_id) == "enabled":
+                if root == "apatch":
+                    log.info("PROP_UNIFY: APatch + Zygisk + %s enabled — PIF active", module_id)
                 return True
         log.debug("PROP_UNIFY: No enabled PIF module — pif.prop is stale")
         return False
@@ -9994,17 +10016,19 @@ img{{max-width:100%;height:auto}}</style></head>
                 log.debug("PROP_UNIFY: PIF not active — skipping mismatch check")
                 return None
 
-            # Read the active PIF config (custom.pif.prop takes precedence)
-            # /data/adb/pif.prop is the primary location for PIF inject-s
+            # Read the active PIF config (AlwaysStrong/tricky_store custom.pif.prop
+            # takes precedence over generic /data/adb/pif.prop)
             pif_values = {}
             for pif_path in [
-                "/data/adb/pif.prop",
                 "/data/adb/tricky_store/custom.pif.prop",
                 "/data/adb/modules/tricky_store/custom.pif.prop",
                 "/data/adb/tricky_store/pif.prop",
                 "/data/adb/modules/tricky_store/pif.prop",
+                "/data/adb/pif.prop",
                 "/data/adb/modules/playintegrityfix/custom.pif.prop",
                 "/data/adb/modules/playintegrityfix/pif.prop",
+                "/data/adb/modules/playintegrityfork/custom.pif.prop",
+                "/data/adb/modules/playintegrityfork/pif.prop",
             ]:
                 r = subprocess.run(
                     ["adb", "shell", "su", "-c",
@@ -10045,7 +10069,9 @@ img{{max-width:100%;height:auto}}</style></head>
                 "fingerprint": fp,
             }
 
-            # Read current system props
+            # Read current system props (include APatch/KSU/Magisk bin dirs
+            # for resetprop, and fall back to getprop if unavailable)
+            root_path = "PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH"
             actual = {}
             prop_map = {
                 "model": "ro.product.model",
@@ -10057,7 +10083,8 @@ img{{max-width:100%;height:auto}}</style></head>
             }
             for key, prop in prop_map.items():
                 r = subprocess.run(
-                    ["adb", "shell", "su", "-c", f"resetprop {prop}"],
+                    ["adb", "shell", "su", "-c",
+                     f"{root_path} resetprop {prop} 2>/dev/null || getprop {prop}"],
                     capture_output=True, text=True, timeout=5)
                 actual[key] = r.stdout.strip() if r.returncode == 0 else ""
 
@@ -10076,7 +10103,7 @@ img{{max-width:100%;height:auto}}</style></head>
             for fp_prop in fp_family:
                 r = subprocess.run(
                     ["adb", "shell", "su", "-c",
-                     f"resetprop {fp_prop}"],
+                     f"{root_path} resetprop {fp_prop} 2>/dev/null || getprop {fp_prop}"],
                     capture_output=True, text=True, timeout=5)
                 fp_actual = (r.stdout.strip()
                              if r.returncode == 0 else "")
@@ -10160,10 +10187,12 @@ img{{max-width:100%;height:auto}}</style></head>
                 if "EXISTS" in check.stdout:
                     script_found = True
                     log.info("PROP_UNIFY: Found prop_unify.sh at %s — executing", script_path)
-                    # Run it with MODPATH set to the module directory
+                    # Run it with MODPATH set to the module directory and
+                    # root tool bins in PATH (needed for resetprop on APatch)
                     mod_dir = script_path.rsplit("/", 1)[0]
                     r = subprocess.run(
                         ["adb", "shell", "su", "-c",
+                         f"PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH "
                          f"MODPATH={mod_dir} sh {script_path} 2>&1"],
                         capture_output=True, text=True, timeout=30)
                     for line in r.stdout.splitlines():
@@ -10214,7 +10243,8 @@ img{{max-width:100%;height:auto}}</style></head>
                         resetprop_cmds.append(f"resetprop --delete ro.product.{part}.{field} 2>/dev/null")
 
                 if resetprop_cmds:
-                    full_cmd = " && ".join(resetprop_cmds)
+                    full_cmd = ("export PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH && "
+                                + " && ".join(resetprop_cmds))
                     r = subprocess.run(
                         ["adb", "shell", "su", "-c", full_cmd],
                         capture_output=True, text=True, timeout=30)
@@ -10265,7 +10295,8 @@ img{{max-width:100%;height:auto}}</style></head>
                                 f"resetprop -n ro.system_ext.build.fingerprint '{ev}'",
                             ]
                     if patch_cmds:
-                        full_cmd = " && ".join(patch_cmds)
+                        full_cmd = ("export PATH=/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH && "
+                                    + " && ".join(patch_cmds))
                         r2 = subprocess.run(
                             ["adb", "shell", "su", "-c", full_cmd],
                             capture_output=True, text=True, timeout=30)
@@ -10290,6 +10321,12 @@ img{{max-width:100%;height:auto}}</style></head>
             # Step 5: Create boot persistence script if requested
             if persist and result.get("status", "").startswith("unified"):
                 self._create_prop_unify_boot_script()
+
+            # Step 6: Refresh ADB-seeded device headers so x-app-device-model
+            # reflects the unified spoofed model (unless Frida already captured
+            # live headers directly from the app).
+            if result.get("status", "").startswith("unified"):
+                self._populate_device_headers(overwrite_seeded=True)
 
             self.mqttc.publish(
                 f"{MQTT_TOPIC_PREFIX}/prop_unify",
@@ -10322,6 +10359,7 @@ img{{max-width:100%;height:auto}}</style></head>
 # Delegates to AlwaysStrong's prop_unify.sh first, then
 # explicitly sets ALL 7 fingerprint family props from PIF config.
 
+export PATH="/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH"
 sleep 15  # wait for modules to initialize
 
 PROP_UNIFY=""
@@ -10974,6 +11012,7 @@ fi
                 with self._lock:
                     old = dict(self._app_headers)
                     self._app_headers.update(new_hdrs)
+                    self._frida_headers_captured = True
                 # Log changes (first capture or delta)
                 if not old:
                     log.info("APP_HEADERS: Captured from VW app: %s",
