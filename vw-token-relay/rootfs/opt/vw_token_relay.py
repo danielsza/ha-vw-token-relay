@@ -73,6 +73,12 @@ VW_USER_LOCALE = os.environ.get("VW_USER_LOCALE", f"en-{_REGION}")
 VW_APP_VERSION = os.environ.get("VW_APP_VERSION", "2026.6.12-9207")
 # Set from the add-on version at image build time (see Dockerfile).
 RELAY_VERSION = os.environ.get("RELAY_VERSION") or "unknown"
+# Text on the app's "Enter PIN" sheet, which can cover the Garage on launch
+VW_APP_PIN_PROMPT = "type your current PIN"
+
+# A vehicle token this long expired is not going to renew; stop waiting for it
+DEAD_TOKEN_MIN = 60
+
 # Texts only the myVW vehicle dashboard shows (its tab bar has no labels).
 VW_DASHBOARD_TEXTS = ("Vehicle location", "Driving data", "Vehicle information")
 
@@ -5947,7 +5953,7 @@ img{{max-width:100%;height:auto}}</style></head>
             # appear on any cold or warm launch, not just during
             # _auto_login, and blocks all further navigation until
             # it is handled.
-            if xml and self.vw_spin:
+            if xml:
                 spin_entered = self._enter_spin_if_present(xml)
                 if spin_entered:
                     log.info("NAV: S-PIN entered via auto-entry — "
@@ -8092,6 +8098,8 @@ img{{max-width:100%;height:auto}}</style></head>
 
     def _enter_spin_if_present(self, xml_str):
         """Detect and enter S-PIN in a dialog. Returns True if SPIN was entered."""
+        if xml_str and self._find_ui_elements(xml_str, text=VW_APP_PIN_PROMPT):
+            return self._enter_app_pin(xml_str)
         if not xml_str or not self.vw_spin:
             return False
 
@@ -8195,6 +8203,64 @@ img{{max-width:100%;height:auto}}</style></head>
         subprocess.run(["adb", "shell", "su", "-c", "input keyevent ENTER"],
                       capture_output=True, timeout=10)
         return True
+
+    def _enter_app_pin(self, xml_str):
+        """Enter the S-PIN on the app's "Enter PIN" sheet.
+
+        The sheet has no resource IDs and unlabelled buttons.  If it is still
+        there after one attempt, stop trying until the add-on restarts, so a
+        wrong S-PIN is never repeated.  Returns True if the sheet closed.
+        """
+        if not self.vw_spin:
+            if not getattr(self, "_pin_warned", False):
+                self._pin_warned = True
+                log.warning("SPIN_ENTRY: The app is asking for your PIN and "
+                            "vw_spin is not set — set it in the add-on "
+                            "options or enter it on the phone")
+            return False
+        if getattr(self, "_pin_failed", False):
+            return False
+        fields = self._find_ui_elements(xml_str, class_name="EditText")
+        if not fields:
+            return False
+
+        def _input(*args):
+            subprocess.run(["adb", "shell", "su", "-c", " ".join(args)],
+                           capture_output=True, timeout=10)
+
+        def _after():
+            time.sleep(3)
+            xml = self._dump_ui_xml()
+            closed = bool(xml) and not self._find_ui_elements(
+                xml, text=VW_APP_PIN_PROMPT)
+            return xml, closed
+
+        log.info("SPIN_ENTRY: App is asking for the PIN — entering S-PIN")
+        _input("input tap", str(fields[0][0]), str(fields[0][1]))
+        time.sleep(1)
+        _input("input text", self.vw_spin)
+        xml, closed = _after()
+        if not closed:
+            # The submit button is the unlabelled one below the field
+            field_bottom = int(fields[0][2].rsplit(",", 1)[1].rstrip("]"))
+            below = [b for b in self._find_ui_elements(xml, class_name="Button")
+                     if b[1] > field_bottom
+                     and b[3].get("clickable") == "true"
+                     and b[3].get("enabled") == "true"]
+            if below:
+                _input("input tap", str(below[0][0]), str(below[0][1]))
+            else:
+                _input("input keyevent ENTER")
+            xml, closed = _after()
+
+        if closed:
+            log.info("SPIN_ENTRY: PIN accepted")
+            return True
+        self._pin_failed = True
+        log.error("SPIN_ENTRY: The PIN screen is still up after one attempt. "
+                  "Not trying again until the add-on restarts — check vw_spin "
+                  "or enter the PIN on the phone")
+        return False
 
     def _clear_app_data(self):
         """Clear VW app data (manual MQTT command only).
@@ -10483,6 +10549,9 @@ fi
                         log.info("Car on screen: %s (was %s)", vehicle_id[:8],
                                  (self._on_screen_vid or "unknown")[:8])
                     self._on_screen_vid = vehicle_id
+                if vehicle_id and datetime.now() > expiry + timedelta(
+                        minutes=DEAD_TOKEN_MIN):
+                    return  # a stale header being replayed
                 if vehicle_id:
                     old = self.tokens.get(vehicle_id, {}).get("token", "")
                     if old != token:
@@ -11592,6 +11661,29 @@ fi
                 return self._on_screen_vid
             return max(self.tokens, key=lambda v: self.tokens[v]["expiry"],
                        default=None)
+
+    def _drop_dead_tokens(self):
+        """Forget vehicle tokens that stopped renewing long ago.
+
+        If it is the token of the car on screen, _tokens_are_fresh() stays
+        False and the app is force-restarted on every keepalive cycle.  Only
+        done while the global token is current, so a real outage is still
+        recovered.  In the rotation between two cars no token gets this old.
+        """
+        now = datetime.now()
+        with self._lock:
+            if (not self.global_expiry
+                    or now > self.global_expiry + timedelta(minutes=10)):
+                return
+            dead = [vid for vid, t in self.tokens.items()
+                    if now > t["expiry"] + timedelta(minutes=DEAD_TOKEN_MIN)]
+            for vid in dead:
+                del self.tokens[vid]
+        for vid in dead:
+            log.warning("Vehicle token %s expired over %d min ago and has not "
+                        "renewed — no longer waiting for it. Check the phone "
+                        "for a prompt blocking the vehicle dashboard",
+                        vid[:8], DEAD_TOKEN_MIN)
 
     def _expected_token_expiries(self):
         """Expiry times of the tokens that should be valid right now.
@@ -13430,6 +13522,8 @@ fi
                         self._starvation_recovery_active = False
                     self._publish_pipeline_health()
                     continue
+
+            self._drop_dead_tokens()
 
             with self._lock:
                 has_any_token = bool(self.tokens) or self.global_token
