@@ -73,7 +73,7 @@ REAL_METHODS = (
     "_token_pipeline_active", "_next_swap_car", "_vehicle_swap_due",
     "_log_swap_waiting_for_token", "_seconds_to_vehicle_swap", "_late_for_cycle",
     "_next_keepalive_wait", "_reopen_app_if_expired", "_get_valid_token",
-    "_publish_pipeline_health",
+    "_publish_pipeline_health", "_drop_dead_tokens",
     # the planned restart of the app and its memory (v1.61.15)
     "_app_restart_plan", "_next_planned_restart", "_seconds_to_planned_restart",
     "_planned_restart_slot", "_quiet_time_slot", "_publish_app_memory",
@@ -90,6 +90,7 @@ REAL_SETTINGS = (
     "APP_MEMORY_CHECK_MINUTES", "APP_HEAP_RESTART_PCT", "APP_HEAP_QUIET_RESTART_PCT",
     "PHONE_MEMORY_LOW_PCT",
     "APP_SHARE_OF_PHONE_PCT", "APP_MEMORY_RESTART_GAP_HOURS", "_WEEKDAY_NAMES",
+    "DEAD_TOKEN_MIN",
 )
 
 
@@ -867,6 +868,55 @@ class RealFailuresStillEscalate(unittest.TestCase):
         self.assertTrue(phone.health)
         self.assertNotIn("healthy", phone.health[-3:])
         self.assertTrue({"critical", "dead"} & set(phone.health), phone.health)
+
+
+class ACarBehindAPrompt(unittest.TestCase):
+    """A prompt of the app (its "Enter PIN" sheet) covers the car: the
+    global token is still renewed, the car's own token is not."""
+
+    class Blocked(Phone):
+        blocked = True
+
+        def _app_shows(self, car):
+            if not self.blocked:
+                super()._app_shows(car)
+
+    def _run(self, **real):
+        phone = self.Blocked(cars=(BUZZ,))
+        for name, stand_in in real.items():
+            setattr(phone, name, stand_in)
+        return phone.run(minutes=5 * 60)
+
+    def test_the_app_is_not_restarted_for_good(self):
+        phone = self._run()
+        # The token ran out at minute 30.  Restarting is worth a try for a
+        # while, but not once the token has been gone for an hour.
+        self.assertTrue(phone.at("restart"))
+        self.assertLess(max(phone.at("restart")), 100)
+        self.assertEqual(phone.tokens, {})
+
+    def test_without_dropping_the_token_it_would_be(self):
+        phone = self._run(_drop_dead_tokens=lambda: None)
+        self.assertGreater(max(phone.at("restart")), 280)
+
+    def test_the_car_counts_again_once_the_prompt_is_gone(self):
+        phone = self._run()
+        phone.blocked = False
+        phone.show(BUZZ)
+        self.assertGreater(phone.tokens[BUZZ]["expiry"], phone.now)
+        self.assertIn(phone.tokens[BUZZ]["expiry"], phone._expected_token_expiries())
+
+    def test_a_replayed_old_token_is_not_taken_back(self):
+        phone = self._run()
+        phone._store_token_from_header(
+            _jwt(phone.now - timedelta(minutes=61), BUZZ), "mqtt_retained")
+        self.assertEqual(phone.tokens, {})
+
+    def test_two_cars_taking_turns_never_lose_a_token(self):
+        phone = Phone().run(minutes=12 * 60)
+        self.assertEqual(set(phone.tokens), {BUZZ, ATLAS})
+        said = [str(c) for c in phone.log.warning.call_args_list]
+        self.assertFalse([s for s in said if "no longer waiting" in s])
 
 
 class ExpectedTokens(unittest.TestCase):

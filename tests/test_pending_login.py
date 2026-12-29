@@ -9,27 +9,38 @@ from pathlib import Path
 SRC = Path(__file__).parents[1] / "vw-token-relay/rootfs/opt/vw_token_relay.py"
 
 
-def _relay(login_age_s, expiry_offset_min, fresh_after_login=False):
+def _relay(login_age_s, expiry_offset_min, fresh_after_login=False,
+           vehicle_offset_min=None):
     tree = ast.parse(SRC.read_text(encoding="utf-8"))
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, ast.FunctionDef) and n.name == "_handle_pending_login")
+    fns = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+           and n.name in ("_handle_pending_login", "_global_token_valid")]
     ns = {"datetime": datetime,
           "log": types.SimpleNamespace(info=lambda *a: None, warning=lambda *a: None,
                                        error=lambda *a: None),
           "time": types.SimpleNamespace(sleep=lambda s: None)}
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
+    exec(compile(ast.Module(body=fns, type_ignores=[]), str(SRC), "exec"), ns)
     calls = []
+    now = datetime.now()
+
+    def auto_login():
+        calls.append("login")
+        if fresh_after_login:
+            relay.global_expiry = datetime.now() + timedelta(minutes=30)
+
     relay = types.SimpleNamespace(
         _login_flow_active=datetime.now() - timedelta(seconds=login_age_s),
-        _maintenance=threading.Event(), _lock=threading.Lock(), tokens={},
+        _maintenance=threading.Event(), _lock=threading.Lock(),
+        tokens={} if vehicle_offset_min is None else {
+            "vid": {"expiry": now + timedelta(minutes=vehicle_offset_min)}},
         global_expiry=datetime.now() + timedelta(minutes=expiry_offset_min),
-        _auto_login=lambda: calls.append("login"),
-        _tokens_are_fresh=lambda: fresh_after_login,
+        _auto_login=auto_login,
+        _global_token_valid=lambda: ns["_global_token_valid"](relay),
         _consecutive_login_failures=2,
         _consecutive_api_failures=0,
         _recovery_attempts_since_success=0,
         _auto_paused=False,
-        _check_auto_pause=lambda: None)
+        pause_checks=[],
+        _check_auto_pause=lambda: relay.pause_checks.append(1))
     return ns["_handle_pending_login"], relay, calls
 
 
@@ -60,6 +71,25 @@ class PendingLoginTests(unittest.TestCase):
         self.assertFalse(handle(relay))
         self.assertEqual(calls, [])
         self.assertIsNone(relay._login_flow_active)
+
+    def test_valid_vehicle_token_does_not_hide_a_logout(self):
+        handle, relay, calls = _relay(200, -5, vehicle_offset_min=10)
+        self.assertTrue(handle(relay))
+        self.assertEqual(calls, ["login"])
+
+    def test_valid_vehicle_token_does_not_allow_a_restart(self):
+        handle, relay, calls = _relay(35, -1, vehicle_offset_min=10)
+        self.assertTrue(handle(relay))
+        self.assertEqual(calls, [])
+        self.assertIsNotNone(relay._login_flow_active)
+
+    def test_login_counts_as_success_before_the_vehicle_token_renews(self):
+        handle, relay, calls = _relay(200, -5, fresh_after_login=True,
+                                      vehicle_offset_min=-1)
+        handle(relay)
+        self.assertEqual(relay._consecutive_login_failures, 0)
+        self.assertEqual(calls, ["login"])
+        self.assertEqual(relay.pause_checks, [])     # not a failed login
 
 
 if __name__ == "__main__":
