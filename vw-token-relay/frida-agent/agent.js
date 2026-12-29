@@ -202,6 +202,7 @@ function diagDelta(prev, curr) {
 // ── ALPN forcing helper (shared between per-SSL and per-CTX hooks) ──
 function forceHttp11Alpn(args) {
     try {
+        if (!args[1] || args[1].isNull()) return false;
         var protosLen = args[2].toInt32();
         if (protosLen <= 0 || protosLen > 256) return false;
         var protosBytes = args[1].readByteArray(protosLen);
@@ -291,7 +292,7 @@ function attachAlpnHook(mod, addr, isCtx) {
 // ── Shared HTTP/1.x request/response parsers (used by both BoringSSL and GMS Conscrypt hooks) ──
 function handleSslWriteBuffer(key, bufPtr, num) {
     _diag.sslWriteCalls++;
-    if (num < 16 || num > 65536) {
+    if (!bufPtr || bufPtr.isNull() || num < 16 || num > 65536) {
         _diag.sslWriteSkipped++;
         return;
     }
@@ -756,7 +757,8 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
     // 3. Direct ByteBuffer write: ENGINE_SSL_write_direct (ssl, [holder], addr, len, ...)
     if (name === 'ENGINE_SSL_write_direct') {
         var secondJ = params.indexOf('J', 1);
-        if (secondJ === -1 || secondJ + 1 >= params.length) return false;
+        if (secondJ === -1 || secondJ + 1 >= params.length ||
+            params[secondJ + 1] !== 'I') return false;
         var addrArgIdx = 2 + secondJ;
         var dLenArgIdx = addrArgIdx + 1;
         try {
@@ -893,14 +895,8 @@ function hookConscryptFromNativeTable(mod) {
     _conscryptTableScanned[modPath] = true;
 
     try {
-        var modStart = mod.base;
-        var modEnd = mod.base.add(mod.size);
         var pSize = Process.pointerSize;
         var entrySize = 3 * pSize;
-
-        function inMod(p) {
-            return p && p.compare(modStart) >= 0 && p.compare(modEnd) < 0;
-        }
 
         var allReadable = mod.enumerateRanges('r--');
         var dataRanges = [];
@@ -915,7 +911,43 @@ function hookConscryptFromNativeTable(mod) {
         }
         if (dataRanges.length === 0 || execRanges.length === 0) return 0;
 
+        // Check actual readable ranges (not raw mod.base..mod.size) so Android 15
+        // PROT_NONE (---p) ELF PT_LOAD alignment guard pages are never touched.
+        function findReadableRange(p) {
+            if (!p || p.isNull()) return null;
+            var sp = stripPtrTag(p);
+            for (var r = 0; r < allReadable.length; r++) {
+                var rr = allReadable[r];
+                if (sp.compare(rr.base) >= 0 && sp.compare(rr.base.add(rr.size)) < 0) {
+                    return rr;
+                }
+            }
+            return null;
+        }
+
+        function readBoundedCString(p, maxLen) {
+            var rr = findReadableRange(p);
+            if (!rr) return null;
+            var sp = stripPtrTag(p);
+            var avail = rr.base.add(rr.size).sub(sp).toInt32();
+            if (avail <= 0) return null;
+            var toRead = Math.min(maxLen || 256, avail);
+            var bytes = sp.readByteArray(toRead);
+            if (!bytes) return null;
+            var arr = new Uint8Array(bytes);
+            var nul = -1;
+            for (var k = 0; k < arr.length; k++) {
+                if (arr[k] === 0) {
+                    nul = k;
+                    break;
+                }
+            }
+            if (nul <= 0) return null;
+            return sp.readUtf8String(nul);
+        }
+
         function inExec(p) {
+            if (!p || p.isNull()) return false;
             var sp = stripPtrTag(p);
             for (var e = 0; e < execRanges.length; e++) {
                 var er = execRanges[e];
@@ -926,12 +958,14 @@ function hookConscryptFromNativeTable(mod) {
             return false;
         }
 
-        // Step 1: locate a unique Conscrypt NativeCrypto method name string in .rodata
+        // Step 1 & 2: try each anchor string until we find a valid JNINativeMethod
+        // { namePtr, sigPtr, fnPtr } entry in .data.rel.ro / .data.
         var anchors = ['setApplicationProtocols', 'ENGINE_SSL_write_direct', 'SSL_write'];
-        var anchorAddrs = [];
-        for (var a = 0; a < anchors.length && anchorAddrs.length === 0; a++) {
+        var foundRange = null;
+        var foundEntry = null;
+        for (var a = 0; a < anchors.length && !foundEntry; a++) {
             var pat = strToNullTermHexPattern(anchors[a]);
-            // Search non-exec readable ranges first (.rodata), fall back to allReadable
+            var anchorAddrs = [];
             var searchLists = [dataRanges, execRanges];
             for (var sl = 0; sl < searchLists.length && anchorAddrs.length === 0; sl++) {
                 var list = searchLists[sl];
@@ -951,37 +985,32 @@ function hookConscryptFromNativeTable(mod) {
                     }
                 }
             }
-        }
 
-        if (anchorAddrs.length === 0) {
-            send({ type: 'status', msg: 'INFO: No Conscrypt NativeCrypto anchor string found in ' + modPath });
-            return 0;
-        }
-
-        // Step 2: find a valid JNINativeMethod { namePtr, sigPtr, fnPtr } pointing to anchorAddr
-        var foundRange = null;
-        var foundEntry = null;
-        for (var ai = 0; ai < anchorAddrs.length && !foundEntry; ai++) {
-            var anchorPtr = anchorAddrs[ai];
-            var ptrPat = ptrToHexPattern(anchorPtr);
-            for (var dr = 0; dr < dataRanges.length && !foundEntry; dr++) {
-                var dRng = dataRanges[dr];
-                var dEnd = dRng.base.add(dRng.size);
-                var ptrHits = [];
-                try { ptrHits = Memory.scanSync(dRng.base, dRng.size, ptrPat); } catch (e) {}
-                for (var ph = 0; ph < ptrHits.length; ph++) {
-                    var cand = ptrHits[ph].address;
-                    if (!cand.and(pSize - 1).equals(0)) continue;
-                    if (cand.add(entrySize).compare(dEnd) > 0) continue;
-                    try {
-                        var sigPtr = cand.add(pSize).readPointer();
-                        var fnPtr = cand.add(2 * pSize).readPointer();
-                        if (inMod(sigPtr) && inExec(fnPtr) && sigPtr.readU8() === 0x28) {
-                            foundRange = dRng;
-                            foundEntry = cand;
-                            break;
-                        }
-                    } catch (e) {}
+            for (var ai = 0; ai < anchorAddrs.length && !foundEntry; ai++) {
+                var anchorPtr = anchorAddrs[ai];
+                var ptrPat = ptrToHexPattern(anchorPtr);
+                for (var dr = 0; dr < dataRanges.length && !foundEntry; dr++) {
+                    var dRng = dataRanges[dr];
+                    var dEnd = dRng.base.add(dRng.size);
+                    var ptrHits = [];
+                    try { ptrHits = Memory.scanSync(dRng.base, dRng.size, ptrPat); } catch (e) {}
+                    for (var ph = 0; ph < ptrHits.length; ph++) {
+                        var cand = ptrHits[ph].address;
+                        if (!cand.and(pSize - 1).equals(0)) continue;
+                        if (cand.add(entrySize).compare(dEnd) > 0) continue;
+                        try {
+                            var sigPtr = cand.add(pSize).readPointer();
+                            var fnPtr = cand.add(2 * pSize).readPointer();
+                            if (inExec(fnPtr)) {
+                                var candSig = readBoundedCString(sigPtr, 256);
+                                if (candSig && candSig.charAt(0) === '(' && candSig.indexOf(')') !== -1) {
+                                    foundRange = dRng;
+                                    foundEntry = cand;
+                                    break;
+                                }
+                            }
+                        } catch (e) {}
+                    }
                 }
             }
         }
@@ -1001,12 +1030,10 @@ function hookConscryptFromNativeTable(mod) {
                 var namePtr = addr.readPointer();
                 var sigPtr = addr.add(pSize).readPointer();
                 var fnPtr = addr.add(2 * pSize).readPointer();
-                if (!inMod(namePtr) || !inMod(sigPtr) || !inExec(fnPtr)) return null;
-                if (sigPtr.readU8() !== 0x28) return null; // must start with '('
-                var mName = namePtr.readCString();
-                var mSig = sigPtr.readCString();
-                if (!mName || mName.length === 0 || mName.length > 128) return null;
-                if (!mSig || mSig.charAt(0) !== '(' || mSig.indexOf(')') === -1) return null;
+                if (!inExec(fnPtr)) return null;
+                var mName = readBoundedCString(namePtr, 128);
+                var mSig = readBoundedCString(sigPtr, 256);
+                if (!mName || !mSig || mSig.charAt(0) !== '(' || mSig.indexOf(')') === -1) return null;
                 return { name: mName, sig: mSig, fnPtr: stripPtrTag(fnPtr) };
             } catch (e) {
                 return null;
@@ -1022,13 +1049,27 @@ function hookConscryptFromNativeTable(mod) {
 
         var hookedHere = [];
         var cur = tableStart;
+        var entries = [];
         for (var fwd = 0; fwd < 1000; fwd++) {
             var ent = readEntry(cur);
             if (!ent) break;
-            if (attachConscryptJniMethod(mod, ent.name, ent.sig, ent.fnPtr)) {
-                hookedHere.push(ent.name);
-            }
+            entries.push(ent);
             cur = cur.add(entrySize);
+        }
+
+        // Batch all NativeCrypto attaches into a single W^X transaction
+        if (entries.length > 0) {
+            var hasTx = typeof Interceptor.beginTransaction === 'function';
+            if (hasTx) Interceptor.beginTransaction();
+            try {
+                for (var ei = 0; ei < entries.length; ei++) {
+                    if (attachConscryptJniMethod(mod, entries[ei].name, entries[ei].sig, entries[ei].fnPtr)) {
+                        hookedHere.push(entries[ei].name);
+                    }
+                }
+            } finally {
+                if (hasTx) Interceptor.endTransaction();
+            }
         }
 
         if (hookedHere.length > 0) {
@@ -1127,6 +1168,20 @@ function scanAndHookSslModules(trigger) {
 // _dlopenDone = true once conscrypt_jni loads or after 30s.
 function installDlopenHooks() {
     if (_dlopenHooked || _dlopenDone) return;
+    // Never live-patch linker64 on an already-running multi-threaded process
+    // (e.g. FRIDA_RUNNING reattach where RenderThread / mqt_js already exist).
+    // Boot + timed rescans + rehook() already discover loaded libraries via
+    // .data.rel.ro scanning without touching linker64.
+    try {
+        var threads = Process.enumerateThreads();
+        for (var ti = 0; ti < threads.length; ti++) {
+            if (/RenderThread|mqt_js/i.test(threads[ti].name || '')) {
+                _dlopenDone = true;
+                send({ type: 'status', msg: 'INFO: Running process detected (' + threads[ti].name + ') — skipping linker64 hook' });
+                return;
+            }
+        }
+    } catch (e) {}
     var matches = findAllNativeExports('__loader_android_dlopen_ext');
     var target = null;
     for (var i = 0; i < matches.length; i++) {
@@ -1183,6 +1238,10 @@ function installDlopenHooks() {
 
 // ── Install native SSL hooks ──
 function installNativeHooks() {
+    // Cache zlib pointers once at boot so nativeGunzip never calls
+    // Process.enumerateModules() (g_dl_mutex) on active SSL threads.
+    ensureZlibFns();
+
     // Scan already-loaded modules first; if conscrypt_jni is already loaded
     // (e.g. FRIDA_RUNNING attach), _dlopenDone is set and linker64 is never touched.
     var hooked = scanAndHookSslModules('boot');
@@ -1195,12 +1254,14 @@ function installNativeHooks() {
     }
 
     // Fallback rescans after resume() in case a library loaded via an internal
-    // linker path.
+    // linker path. Skip redundant scans once hooks and conscrypt_jni are settled.
     var delays = [2000, 5000, 15000, 30000];
     for (var i = 0; i < delays.length; i++) {
         (function (ms) {
             setTimeout(function () {
-                scanAndHookSslModules('rescan_' + (ms / 1000) + 's');
+                if (!_hooksInstalled || !_dlopenDone) {
+                    scanAndHookSslModules('rescan_' + (ms / 1000) + 's');
+                }
                 if (ms === 5000) {
                     var inv = getSslModuleInventory();
                     send({
@@ -1303,19 +1364,33 @@ function dechunk(raw) {
     return result || raw; // fallback to raw if dechunking fails
 }
 
-// ── Native gzip decompression via zlib ──
-function nativeGunzip(fullResp, bodyStartOffset) {
+// ── Cached zlib functions (resolved once at boot, avoids g_dl_mutex on SSL threads) ──
+var _zlibFns = null;
+
+function ensureZlibFns() {
+    if (_zlibFns) return _zlibFns;
     var inflateInit2Ptr = findNativeExport('inflateInit2_');
     var inflatePtr      = findNativeExport('inflate');
     var inflateEndPtr   = findNativeExport('inflateEnd');
+    if (!inflateInit2Ptr || !inflatePtr || !inflateEndPtr) return null;
+    _zlibFns = {
+        inflateInit2: new NativeFunction(inflateInit2Ptr, 'int', ['pointer', 'int', 'pointer', 'int']),
+        inflateF:     new NativeFunction(inflatePtr,      'int', ['pointer', 'int']),
+        inflateEnd:   new NativeFunction(inflateEndPtr,   'int', ['pointer']),
+    };
+    return _zlibFns;
+}
 
-    if (!inflateInit2Ptr || !inflatePtr || !inflateEndPtr) {
+// ── Native gzip decompression via zlib ──
+function nativeGunzip(fullResp, bodyStartOffset) {
+    var z = ensureZlibFns();
+    if (!z) {
         throw new Error('zlib not found');
     }
 
-    var inflateInit2 = new NativeFunction(inflateInit2Ptr, 'int', ['pointer', 'int', 'pointer', 'int']);
-    var inflateF     = new NativeFunction(inflatePtr,      'int', ['pointer', 'int']);
-    var inflateEnd   = new NativeFunction(inflateEndPtr,   'int', ['pointer']);
+    var inflateInit2 = z.inflateInit2;
+    var inflateF     = z.inflateF;
+    var inflateEnd   = z.inflateEnd;
 
     // Extract raw body bytes
     var bodyStr = fullResp.substring(bodyStartOffset);
@@ -1364,17 +1439,14 @@ function nativeGunzip(fullResp, bodyStartOffset) {
 // which corrupts binary gzip bytes (replacing invalid UTF-8 with U+FFFD).
 // This version works from the raw byte copies stored during SSL_read.
 function nativeGunzipFromChunks(chunks, headerByteLen, totalRawBytes) {
-    var inflateInit2Ptr = findNativeExport('inflateInit2_');
-    var inflatePtr      = findNativeExport('inflate');
-    var inflateEndPtr   = findNativeExport('inflateEnd');
-
-    if (!inflateInit2Ptr || !inflatePtr || !inflateEndPtr) {
+    var z = ensureZlibFns();
+    if (!z) {
         throw new Error('zlib not found');
     }
 
-    var inflateInit2 = new NativeFunction(inflateInit2Ptr, 'int', ['pointer', 'int', 'pointer', 'int']);
-    var inflateF     = new NativeFunction(inflatePtr,      'int', ['pointer', 'int']);
-    var inflateEnd   = new NativeFunction(inflateEndPtr,   'int', ['pointer']);
+    var inflateInit2 = z.inflateInit2;
+    var inflateF     = z.inflateF;
+    var inflateEnd   = z.inflateEnd;
 
     // Concatenate raw body chunks into a single buffer, skipping header bytes
     // The first chunk(s) contain headers; we need to skip headerByteLen bytes total

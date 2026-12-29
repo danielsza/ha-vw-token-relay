@@ -270,13 +270,22 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("findAllNativeExports('dlopen')", agent_code)
         self.assertNotIn("findNativeExport('dlopen')", agent_code)
         self.assertNotIn("findAllNativeExports('android_dlopen_ext')", agent_code)
+        self.assertNotIn("findNativeExport('android_dlopen_ext')", agent_code)
         # 2. Never patch libart.so!RegisterNatives and never call .detach()
         self.assertNotIn("registerNativesPtr", agent_code)
+        self.assertNotIn("RegisterNatives", agent_code)
         self.assertNotIn(".detach()", agent_code)
-        # 3. Skip Chromium / Cronet / WebView in ALPN, SSL_write, and SSL_read
+        # 3. Skip linker64 patching on already-running processes (FRIDA_RUNNING)
+        self.assertIn("RenderThread|mqt_js", agent_code)
+        # 4. Bounded readable-range reads (avoid PROT_NONE ELF gaps) + cached zlib
+        self.assertIn("function findReadableRange", agent_code)
+        self.assertIn("function readBoundedCString", agent_code)
+        self.assertIn("function ensureZlibFns", agent_code)
+        self.assertIn("Interceptor.beginTransaction", agent_code)
+        # 5. Skip Chromium / Cronet / WebView in ALPN, SSL_write, and SSL_read
         self.assertIn("_SKIP_SSL_MOD_RE", agent_code)
         self.assertIn("cronet|tethering|webview|monochrome|trichrome|chromium", agent_code)
-        # 4. Static ALPN buffer + JNI exception guards
+        # 6. Static ALPN buffer + JNI exception guards
         self.assertIn("_H11_ALPN_BUF", agent_code)
         self.assertIn("ExceptionCheck", agent_code)
         self.assertIn("ExceptionClear", agent_code)
