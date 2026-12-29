@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261227-v1.61.17-no-mqtt-topic-option" > /tmp/.build_marker
+RUN echo "force-rebuild-20261228-v1.62.0-pixel-apatch" > /tmp/.build_marker
 
 # Pass add-on version into the image so the relay can log it.
 ARG BUILD_VERSION
