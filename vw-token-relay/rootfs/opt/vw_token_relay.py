@@ -12522,6 +12522,12 @@ fi
 
         self._publish_pipeline_health()
 
+    def _global_token_valid(self):
+        """True if the global token, which every login renews, is unexpired."""
+        with self._lock:
+            return bool(self.global_expiry
+                        and self.global_expiry > datetime.now())
+
     def _handle_pending_login(self):
         """Give a login screen time to finish, then fill it in.
 
@@ -12531,12 +12537,10 @@ fi
         """
         if not self._login_flow_active or self._maintenance.is_set():
             return False
-        with self._lock:
-            expiries = [t["expiry"] for t in self.tokens.values()]
-            if self.global_expiry:
-                expiries.append(self.global_expiry)
-        if expiries and max(expiries) > datetime.now():
-            self._login_flow_active = None  # a valid token: login succeeded
+        # Only the global token proves a login.  A vehicle token from before the
+        # logout can stay valid for up to 30 min.
+        if self._global_token_valid():
+            self._login_flow_active = None  # login succeeded
             return False
 
         login_age = (datetime.now() - self._login_flow_active).total_seconds()
@@ -12556,7 +12560,8 @@ fi
         except Exception as e:
             log.error("Auto-login from stale login flow failed: %s", e)
         time.sleep(15)
-        if self._tokens_are_fresh():
+        # The vehicle token may only renew later, once the S-PIN is entered
+        if self._global_token_valid():
             log.info("Token flow recovered after auto-login from stale login")
             self._recovery_attempts_since_success = 0
             self._consecutive_api_failures = 0
