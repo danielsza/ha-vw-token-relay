@@ -24,20 +24,21 @@ function findAllNativeExports(name) {
     return matches;
 }
 
-// ── VW Token Relay — Frida Agent v3.7 (Safe Multi-SSL + Scoped GMS Conscrypt JNI) ──
+// ── VW Token Relay — Frida Agent v3.8 (Zero-Detach Multi-SSL + .data.rel.ro Conscrypt JNI) ──
 //
-// Changes from v3.6:
-//   - MediaTek / Android 15 safety fixes (prevents SIGABRT in RenderThread):
-//     1. Skip ALPN HTTP/1.1 downgrade for Chromium/Cronet/tethering libssl.
-//     2. Never hook libdl.so's dlopen/android_dlopen_ext stubs (which use
-//        __builtin_return_address(0) for linker namespaces). Instead hook
-//        linker64's __loader_android_dlopen_ext (caller_addr already in x3),
-//        trigger only on *conscrypt*jni*, and detach once loaded (or at 30s).
-//     3. Scope JNIEnv::RegisterNatives strictly to the JNI_OnLoad thread ID
-//        and detach it immediately in JNI_OnLoad.onLeave (~1ms window) so
-//        RenderThread and all other threads never run through it.
-//     4. Add JNI ExceptionCheck (index 228) and byte[] bounds checks before
-//        GetByteArrayRegion to prevent CheckJNI aborts.
+// Changes from v3.7:
+//   - Eliminate ALL live libart.so patching and ALL Interceptor.detach() calls:
+//     1. Discover GMS Conscrypt's NativeCrypto methods by scanning
+//        libconscrypt_*_jni.so's own .data.rel.ro JNINativeMethod table
+//        (zero bytes of libart.so touched, no JNI_OnLoad/RegisterNatives hook,
+//        also works on FRIDA_RUNNING reattach).
+//     2. Soft-disable linker64!__loader_android_dlopen_ext (never call .detach(),
+//        strictly match /\/linker(64)?$/i, skip if conscrypt_jni is already loaded).
+//     3. Skip Chromium/Cronet/WebView modules in ALPN, SSL_write, and SSL_read
+//        (no Cronet DCHECK, no HTTP/2 UTF-8 exception storm on Cortex-A53).
+//     4. Use a single static _H11_ALPN_BUF allocated once at boot (no UAF in
+//        onEnter-only ALPN hooks), single-pass module scan, ExceptionClear (17)
+//        on NewByteArray OOM, and strict I,I / size guards on Conscrypt JNI hooks.
 //
 // Changes from v3.5:
 //   - Intercept GMS dynamic Conscrypt (libconscrypt_gmscore_jni.so), which
@@ -146,9 +147,20 @@ var _alpnCtxForced = false;      // per-CTX ALPN hook fired at least once
 var _hookedAddrs = {};           // addr.toString() -> symbol name
 var _hookedModules = {};         // module.path -> [symbol, ...]
 var _dlopenHooked = false;
-var _dlopenListener = null;
 var _dlopenDone = false;
+var _conscryptTableScanned = {}; // module.path -> true
 var _conscryptJniHooked = {};    // methodName -> true
+
+// Static HTTP/1.1 ALPN wire-format buffer (\x08http/1.1), allocated once at
+// boot so onEnter-only ALPN hooks never risk V8 GC freeing the buffer while
+// BoringSSL is still reading it.
+var _H11_ALPN_BUF = Memory.alloc(9);
+_H11_ALPN_BUF.writeByteArray([0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31]);
+
+// Chromium / Cronet / WebView libraries: VW token traffic rides OkHttp
+// (Conscrypt/BoringSSL), never Cronet/WebView. Skipping them avoids both
+// Chromium's ALPN DCHECK abort and HTTP/2 UTF-8 decode exception storms.
+var _SKIP_SSL_MOD_RE = /cronet|tethering|webview|monochrome|trichrome|chromium/i;
 
 // ── Diagnostic counters (cumulative since agent boot) ──
 // Used by rehook()/getStats() so Python keepalive can determine
@@ -188,7 +200,7 @@ function diagDelta(prev, curr) {
 }
 
 // ── ALPN forcing helper (shared between per-SSL and per-CTX hooks) ──
-function forceHttp11Alpn(args, hookCtx) {
+function forceHttp11Alpn(args) {
     try {
         var protosLen = args[2].toInt32();
         if (protosLen <= 0 || protosLen > 256) return false;
@@ -204,12 +216,9 @@ function forceHttp11Alpn(args, hookCtx) {
             }
         }
         if (hasH2) {
-            // Replace with http/1.1 only: \x08http/1.1
-            var h11 = Memory.alloc(9);
-            h11.writeByteArray([0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31]);
-            args[1] = h11;
+            // Replace with static http/1.1 only buffer: \x08http/1.1
+            args[1] = _H11_ALPN_BUF;
             args[2] = ptr(9);
-            hookCtx._mem = h11; // prevent GC
             return true;
         }
     } catch (e) {
@@ -246,13 +255,9 @@ function attachAlpnHook(mod, addr, isCtx) {
     var symName = isCtx ? 'SSL_CTX_set_alpn_protos' : 'SSL_set_alpn_protos';
     var addrKey = addr.toString();
     if (_hookedAddrs[addrKey]) return false;
-    // Chromium/Cronet aborts (internal DCHECK on the negotiated protocol)
-    // when its ALPN is forced to HTTP/1.1. VW token traffic rides okhttp
-    // (Conscrypt/BoringSSL), never Cronet, so never downgrade a Cronet lib —
-    // forcing it crashed the VW app on MediaTek (SIGABRT ~3s after resume).
     var alpnModPath = mod.path || mod.name || '';
-    if (/cronet|tethering/i.test(alpnModPath)) {
-        _hookedAddrs[addrKey] = 'alpn-skipped:cronet';
+    if (_SKIP_SSL_MOD_RE.test(alpnModPath)) {
+        _hookedAddrs[addrKey] = 'skipped:chromium';
         send({ type: 'status', msg: 'ALPN HTTP/1.1 downgrade skipped for Chromium/Cronet: ' + alpnModPath });
         return false;
     }
@@ -261,13 +266,13 @@ function attachAlpnHook(mod, addr, isCtx) {
             onEnter: function (args) {
                 if (isCtx) {
                     _diag.alpnCtxCalls++;
-                    if (forceHttp11Alpn(args, this)) {
+                    if (forceHttp11Alpn(args)) {
                         _alpnCtxForced = true;
                         _diag.alpnCtxH2Stripped++;
                     }
                 } else {
                     _diag.alpnPerSslCalls++;
-                    if (forceHttp11Alpn(args, this)) {
+                    if (forceHttp11Alpn(args)) {
                         _alpnForced = true;
                         _diag.alpnPerSslH2Stripped++;
                     }
@@ -540,6 +545,11 @@ function handleSslReadBuffer(key, bufPtr, bytesRead) {
 function attachSslWriteHook(mod, addr) {
     var addrKey = addr.toString();
     if (_hookedAddrs[addrKey]) return false;
+    var modPath = mod.path || mod.name || '';
+    if (_SKIP_SSL_MOD_RE.test(modPath)) {
+        _hookedAddrs[addrKey] = 'skipped:chromium';
+        return false;
+    }
     try {
         Interceptor.attach(addr, {
             onEnter: function (args) {
@@ -547,10 +557,10 @@ function attachSslWriteHook(mod, addr) {
             }
         });
         _hookedAddrs[addrKey] = 'SSL_write';
-        recordHookedModule(mod.path || mod.name, 'SSL_write');
+        recordHookedModule(modPath, 'SSL_write');
         return true;
     } catch (e) {
-        send({ type: 'hook_error', error: 'Attach SSL_write in ' + (mod.path || mod.name) + ' failed: ' + e.toString() });
+        send({ type: 'hook_error', error: 'Attach SSL_write in ' + modPath + ' failed: ' + e.toString() });
         return false;
     }
 }
@@ -558,6 +568,11 @@ function attachSslWriteHook(mod, addr) {
 function attachSslReadHook(mod, addr) {
     var addrKey = addr.toString();
     if (_hookedAddrs[addrKey]) return false;
+    var modPath = mod.path || mod.name || '';
+    if (_SKIP_SSL_MOD_RE.test(modPath)) {
+        _hookedAddrs[addrKey] = 'skipped:chromium';
+        return false;
+    }
     try {
         Interceptor.attach(addr, {
             onEnter: function (args) {
@@ -571,10 +586,10 @@ function attachSslReadHook(mod, addr) {
             }
         });
         _hookedAddrs[addrKey] = 'SSL_read';
-        recordHookedModule(mod.path || mod.name, 'SSL_read');
+        recordHookedModule(modPath, 'SSL_read');
         return true;
     } catch (e) {
-        send({ type: 'hook_error', error: 'Attach SSL_read in ' + (mod.path || mod.name) + ' failed: ' + e.toString() });
+        send({ type: 'hook_error', error: 'Attach SSL_read in ' + modPath + ' failed: ' + e.toString() });
         return false;
     }
 }
@@ -582,10 +597,13 @@ function attachSslReadHook(mod, addr) {
 // ── Pure-native JNI hooks for GMS Conscrypt (libconscrypt_gmscore_jni.so) ──
 // Google Play Services' ProviderInstaller loads libconscrypt_gmscore_jni.so
 // after startup and installs it as Security Provider #1. Its BoringSSL is
-// statically linked with hidden symbols (no SSL_write/SSL_read exports), so
-// we hook its JNI_OnLoad -> thread-scoped JNIEnv::RegisterNatives (detached
-// immediately in JNI_OnLoad.onLeave) via standard JNI vtable indices
-// (171/176/200/208/215/228) — pure C, zero Java bridge, GC-safe.
+// statically linked with hidden symbols (no SSL_write/SSL_read exports).
+// Instead of hooking libart.so!RegisterNatives (unsafe under live multi-
+// threaded ARMv8.0-A / Android 15 W^X), we locate NativeCrypto's static
+// JNINativeMethod[] table directly inside libconscrypt_*_jni.so's own
+// .data.rel.ro section and attach to those functions directly. Zero bytes of
+// libart.so are ever touched, zero Interceptor.detach() calls exist, and it
+// works on both spawn-gating and FRIDA_RUNNING attaches.
 var _jniFns = null;
 
 function ensureJniHelpers(env) {
@@ -593,11 +611,11 @@ function ensureJniHelpers(env) {
     var vtable = env.readPointer();
     var pSize = Process.pointerSize;
     _jniFns = {
+        ExceptionClear:     new NativeFunction(vtable.add(17 * pSize).readPointer(),  'void',    ['pointer']),
         GetArrayLength:     new NativeFunction(vtable.add(171 * pSize).readPointer(), 'int',     ['pointer', 'pointer']),
         NewByteArray:       new NativeFunction(vtable.add(176 * pSize).readPointer(), 'pointer', ['pointer', 'int']),
         GetByteArrayRegion: new NativeFunction(vtable.add(200 * pSize).readPointer(), 'void',    ['pointer', 'pointer', 'int', 'int', 'pointer']),
         SetByteArrayRegion: new NativeFunction(vtable.add(208 * pSize).readPointer(), 'void',    ['pointer', 'pointer', 'int', 'int', 'pointer']),
-        registerNativesPtr: vtable.add(215 * pSize).readPointer(),
         ExceptionCheck:     new NativeFunction(vtable.add(228 * pSize).readPointer(), 'uint8',   ['pointer']),
     };
     return _jniFns;
@@ -647,6 +665,7 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
                     else _diag.alpnPerSslCalls++;
                     try {
                         var env = args[0];
+                        if (!env || env.isNull()) return;
                         var jni = ensureJniHelpers(env);
                         if (jni.ExceptionCheck(env)) return;
                         var jarr = args[protoArgIdx];
@@ -666,9 +685,7 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
                         if (hasH2) {
                             var newJarr = jni.NewByteArray(env, 9);
                             if (newJarr && !newJarr.isNull()) {
-                                var h11 = Memory.alloc(9);
-                                h11.writeByteArray([0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31]);
-                                jni.SetByteArrayRegion(env, newJarr, 0, 9, h11);
+                                jni.SetByteArrayRegion(env, newJarr, 0, 9, _H11_ALPN_BUF);
                                 args[protoArgIdx] = newJarr;
                                 if (isCtx) {
                                     _alpnCtxForced = true;
@@ -677,6 +694,8 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
                                     _alpnForced = true;
                                     _diag.alpnPerSslH2Stripped++;
                                 }
+                            } else if (jni.ExceptionCheck(env)) {
+                                jni.ExceptionClear(env);
                             }
                         }
                     } catch (e) {
@@ -697,7 +716,8 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
     // 2. Heap byte[] writes: SSL_write / ENGINE_SSL_write_heap
     if (name === 'SSL_write' || name === 'ENGINE_SSL_write_heap') {
         var bIdx = params.indexOf('[B');
-        if (bIdx === -1 || bIdx + 2 >= params.length) return false;
+        if (bIdx === -1 || bIdx + 2 >= params.length ||
+            params[bIdx + 1] !== 'I' || params[bIdx + 2] !== 'I') return false;
         var bufArgIdx = 2 + bIdx;
         var offArgIdx = bufArgIdx + 1;
         var lenArgIdx = bufArgIdx + 2;
@@ -706,6 +726,7 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
                 onEnter: function (args) {
                     try {
                         var env = args[0];
+                        if (!env || env.isNull()) return;
                         var jni = ensureJniHelpers(env);
                         if (jni.ExceptionCheck(env)) return;
                         var jarr = args[bufArgIdx];
@@ -764,7 +785,8 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
     // 4. Heap byte[] reads: SSL_read / ENGINE_SSL_read_heap
     if (name === 'SSL_read' || name === 'ENGINE_SSL_read_heap') {
         var rbIdx = params.indexOf('[B');
-        if (rbIdx === -1 || rbIdx + 2 >= params.length) return false;
+        if (rbIdx === -1 || rbIdx + 2 >= params.length ||
+            params[rbIdx + 1] !== 'I' || params[rbIdx + 2] !== 'I') return false;
         var rBufArgIdx = 2 + rbIdx;
         var rOffArgIdx = rBufArgIdx + 1;
         try {
@@ -778,7 +800,7 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
                 onLeave: function (retval) {
                     var bytesRead = retval.toInt32();
                     if (bytesRead <= 0 || bytesRead > 262144) return;
-                    if (!this._jarr || this._jarr.isNull() || this._off < 0) return;
+                    if (!this._env || this._env.isNull() || !this._jarr || this._jarr.isNull() || this._off < 0) return;
                     try {
                         var jni = ensureJniHelpers(this._env);
                         if (jni.ExceptionCheck(this._env)) return;
@@ -815,7 +837,7 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
                 },
                 onLeave: function (retval) {
                     var bytesRead = retval.toInt32();
-                    if (bytesRead <= 0 || !this._bufPtr || this._bufPtr.isNull()) return;
+                    if (bytesRead <= 0 || bytesRead > 262144 || !this._bufPtr || this._bufPtr.isNull()) return;
                     handleSslReadBuffer(this._sslKey, this._bufPtr, bytesRead);
                 }
             });
@@ -832,130 +854,204 @@ function attachConscryptJniMethod(mod, name, sig, fnPtr) {
     return false;
 }
 
-function attachScopedRegisterNatives(env, targetTid) {
-    if (!env || env.isNull()) return null;
+function strToNullTermHexPattern(s) {
+    var hex = [];
+    for (var i = 0; i < s.length; i++) {
+        hex.push(('0' + s.charCodeAt(i).toString(16)).slice(-2));
+    }
+    hex.push('00');
+    return hex.join(' ');
+}
+
+function ptrToHexPattern(ptrVal) {
+    var pSize = Process.pointerSize;
+    var buf = Memory.alloc(pSize);
+    buf.writePointer(ptrVal);
+    var bytes = new Uint8Array(buf.readByteArray(pSize));
+    var hex = [];
+    for (var i = 0; i < bytes.length; i++) {
+        hex.push(('0' + bytes[i].toString(16)).slice(-2));
+    }
+    return hex.join(' ');
+}
+
+function stripPtrTag(p) {
+    if (p && typeof p.strip === 'function') {
+        try { return p.strip(); } catch (e) {}
+    }
+    return p;
+}
+
+// ── Discover NativeCrypto JNINativeMethod[] inside libconscrypt_*_jni.so ──
+// Scans the module's own .data.rel.ro / .data ranges for the static
+// JNINativeMethod table anchored on "setApplicationProtocols" / "SSL_write".
+// Touches ZERO bytes of libart.so and performs ZERO Interceptor.detach() calls.
+function hookConscryptFromNativeTable(mod) {
+    var modPath = mod.path || mod.name || '';
+    if (!/conscrypt.*jni/i.test(modPath)) return 0;
+    if (_conscryptTableScanned[modPath]) return 0;
+    _conscryptTableScanned[modPath] = true;
+
     try {
-        var jni = ensureJniHelpers(env);
-        var rnPtr = jni.registerNativesPtr;
-        return Interceptor.attach(rnPtr, {
-            onEnter: function (args) {
-                // Only inspect registrations on the thread currently running
-                // libconscrypt_*_jni.so's JNI_OnLoad. RenderThread and all
-                // other threads return immediately without touching args/maps.
-                if (Process.getCurrentThreadId() !== targetTid) return;
-                try {
-                    var methodsPtr = args[2];
-                    var nMethods = args[3].toInt32();
-                    if (!methodsPtr || methodsPtr.isNull() || nMethods <= 0 || nMethods > 2000) return;
+        var modStart = mod.base;
+        var modEnd = mod.base.add(mod.size);
+        var pSize = Process.pointerSize;
+        var entrySize = 3 * pSize;
 
-                    var pSize = Process.pointerSize;
-                    var firstFn = methodsPtr.add(2 * pSize).readPointer();
-                    var ownerMod = Process.findModuleByAddress(firstFn);
-                    if (!ownerMod) return;
-                    var ownerPath = ownerMod.path || ownerMod.name || '';
-                    if (!/conscrypt/i.test(ownerPath)) return;
+        function inMod(p) {
+            return p && p.compare(modStart) >= 0 && p.compare(modEnd) < 0;
+        }
 
-                    var hookedHere = [];
-                    var skippedInteresting = [];
-                    for (var i = 0; i < nMethods; i++) {
-                        var entry = methodsPtr.add(i * 3 * pSize);
-                        var namePtr = entry.readPointer();
-                        var sigPtr = entry.add(pSize).readPointer();
-                        var fnPtr = entry.add(2 * pSize).readPointer();
-                        if (namePtr.isNull() || sigPtr.isNull() || fnPtr.isNull()) continue;
-                        var mName = namePtr.readCString();
-                        var mSig = sigPtr.readCString();
-                        if (attachConscryptJniMethod(ownerMod, mName, mSig, fnPtr)) {
-                            hookedHere.push(mName);
-                        } else if (/^(SSL_write|SSL_read|ENGINE_SSL_(write|read)|setApplicationProtocols|SSL_.*alpn)/i.test(mName)) {
-                            skippedInteresting.push(mName + mSig);
-                        }
-                    }
-                    if (hookedHere.length > 0) {
-                        _hooksInstalled = true;
-                        send({
-                            type: 'status',
-                            msg: 'Hooked Conscrypt JNI methods in ' + ownerPath + ': [' + hookedHere.join(', ') + ']'
-                        });
-                    }
-                    if (skippedInteresting.length > 0) {
-                        send({
-                            type: 'status',
-                            msg: 'Conscrypt JNI methods not hooked (sig/type): ' + skippedInteresting.join(' ; ')
-                        });
-                    }
-                } catch (e) {
-                    send({ type: 'hook_error', error: 'RegisterNatives hook error: ' + e.toString() });
+        var allReadable = mod.enumerateRanges('r--');
+        var dataRanges = [];
+        var execRanges = [];
+        for (var i = 0; i < allReadable.length; i++) {
+            var rng = allReadable[i];
+            if (rng.protection.indexOf('x') !== -1) {
+                execRanges.push(rng);
+            } else {
+                dataRanges.push(rng);
+            }
+        }
+        if (dataRanges.length === 0 || execRanges.length === 0) return 0;
+
+        function inExec(p) {
+            var sp = stripPtrTag(p);
+            for (var e = 0; e < execRanges.length; e++) {
+                var er = execRanges[e];
+                if (sp.compare(er.base) >= 0 && sp.compare(er.base.add(er.size)) < 0) {
+                    return true;
                 }
             }
-        });
-    } catch (e) {
-        send({ type: 'hook_error', error: 'Attach scoped RegisterNatives failed: ' + e.toString() });
-        return null;
-    }
-}
+            return false;
+        }
 
-function hookConscryptJniOnLoad() {
-    var mods = Process.enumerateModules();
-    for (var i = 0; i < mods.length; i++) {
-        var mod = mods[i];
-        var p = mod.path || mod.name || '';
-        if (!/conscrypt.*jni/i.test(p)) continue;
-        try {
-            var onLoad = mod.findExportByName('JNI_OnLoad');
-            if (!onLoad) continue;
-            var addrKey = onLoad.toString();
-            if (_hookedAddrs[addrKey]) continue;
-            var onLoadListener = null;
-            onLoadListener = Interceptor.attach(onLoad, {
-                onEnter: function (args) {
-                    this._rnListener = null;
-                    try {
-                        var vm = args[0];
-                        if (!vm || vm.isNull()) return;
-                        var vmVtable = vm.readPointer();
-                        var getEnvPtr = vmVtable.add(6 * Process.pointerSize).readPointer();
-                        var GetEnv = new NativeFunction(getEnvPtr, 'int', ['pointer', 'pointer', 'int']);
-                        var envOut = Memory.alloc(Process.pointerSize);
-                        if (GetEnv(vm, envOut, 0x00010006) === 0) {
-                            this._rnListener = attachScopedRegisterNatives(
-                                envOut.readPointer(),
-                                Process.getCurrentThreadId()
-                            );
+        // Step 1: locate a unique Conscrypt NativeCrypto method name string in .rodata
+        var anchors = ['setApplicationProtocols', 'ENGINE_SSL_write_direct', 'SSL_write'];
+        var anchorAddrs = [];
+        for (var a = 0; a < anchors.length && anchorAddrs.length === 0; a++) {
+            var pat = strToNullTermHexPattern(anchors[a]);
+            // Search non-exec readable ranges first (.rodata), fall back to allReadable
+            var searchLists = [dataRanges, execRanges];
+            for (var sl = 0; sl < searchLists.length && anchorAddrs.length === 0; sl++) {
+                var list = searchLists[sl];
+                for (var r = 0; r < list.length; r++) {
+                    var rng2 = list[r];
+                    var hits = [];
+                    try { hits = Memory.scanSync(rng2.base, rng2.size, pat); } catch (e) {}
+                    for (var h = 0; h < hits.length; h++) {
+                        var addr = hits[h].address;
+                        // Ensure exact match (preceded by NUL byte unless at range start)
+                        if (addr.compare(rng2.base) > 0) {
+                            try {
+                                if (addr.sub(1).readU8() !== 0) continue;
+                            } catch (e) { continue; }
                         }
-                    } catch (e) {
-                        send({ type: 'hook_error', error: 'Conscrypt JNI_OnLoad hook error: ' + e.toString() });
-                    }
-                },
-                onLeave: function () {
-                    // Detach RegisterNatives immediately so libart.so is restored
-                    // as soon as Conscrypt finishes registering NativeCrypto.
-                    if (this._rnListener) {
-                        try {
-                            this._rnListener.detach();
-                        } catch (e) {}
-                        this._rnListener = null;
-                        send({ type: 'status', msg: 'Conscrypt JNI_OnLoad complete — detached scoped RegisterNatives hook' });
-                    }
-                    if (onLoadListener) {
-                        var l = onLoadListener;
-                        onLoadListener = null;
-                        setTimeout(function () {
-                            try { l.detach(); } catch (e) {}
-                        }, 0);
+                        anchorAddrs.push(addr);
                     }
                 }
+            }
+        }
+
+        if (anchorAddrs.length === 0) {
+            send({ type: 'status', msg: 'INFO: No Conscrypt NativeCrypto anchor string found in ' + modPath });
+            return 0;
+        }
+
+        // Step 2: find a valid JNINativeMethod { namePtr, sigPtr, fnPtr } pointing to anchorAddr
+        var foundRange = null;
+        var foundEntry = null;
+        for (var ai = 0; ai < anchorAddrs.length && !foundEntry; ai++) {
+            var anchorPtr = anchorAddrs[ai];
+            var ptrPat = ptrToHexPattern(anchorPtr);
+            for (var dr = 0; dr < dataRanges.length && !foundEntry; dr++) {
+                var dRng = dataRanges[dr];
+                var dEnd = dRng.base.add(dRng.size);
+                var ptrHits = [];
+                try { ptrHits = Memory.scanSync(dRng.base, dRng.size, ptrPat); } catch (e) {}
+                for (var ph = 0; ph < ptrHits.length; ph++) {
+                    var cand = ptrHits[ph].address;
+                    if (!cand.and(pSize - 1).equals(0)) continue;
+                    if (cand.add(entrySize).compare(dEnd) > 0) continue;
+                    try {
+                        var sigPtr = cand.add(pSize).readPointer();
+                        var fnPtr = cand.add(2 * pSize).readPointer();
+                        if (inMod(sigPtr) && inExec(fnPtr) && sigPtr.readU8() === 0x28) {
+                            foundRange = dRng;
+                            foundEntry = cand;
+                            break;
+                        }
+                    } catch (e) {}
+                }
+            }
+        }
+
+        if (!foundEntry) {
+            send({ type: 'status', msg: 'INFO: Conscrypt JNINativeMethod table not found in .data.rel.ro of ' + modPath });
+            return 0;
+        }
+
+        // Step 3: walk backward and forward across the contiguous JNINativeMethod[] array
+        var rStart = foundRange.base;
+        var rEnd = foundRange.base.add(foundRange.size);
+
+        function readEntry(addr) {
+            if (addr.compare(rStart) < 0 || addr.add(entrySize).compare(rEnd) > 0) return null;
+            try {
+                var namePtr = addr.readPointer();
+                var sigPtr = addr.add(pSize).readPointer();
+                var fnPtr = addr.add(2 * pSize).readPointer();
+                if (!inMod(namePtr) || !inMod(sigPtr) || !inExec(fnPtr)) return null;
+                if (sigPtr.readU8() !== 0x28) return null; // must start with '('
+                var mName = namePtr.readCString();
+                var mSig = sigPtr.readCString();
+                if (!mName || mName.length === 0 || mName.length > 128) return null;
+                if (!mSig || mSig.charAt(0) !== '(' || mSig.indexOf(')') === -1) return null;
+                return { name: mName, sig: mSig, fnPtr: stripPtrTag(fnPtr) };
+            } catch (e) {
+                return null;
+            }
+        }
+
+        var tableStart = foundEntry;
+        for (var back = 0; back < 500; back++) {
+            var prev = tableStart.sub(entrySize);
+            if (!readEntry(prev)) break;
+            tableStart = prev;
+        }
+
+        var hookedHere = [];
+        var cur = tableStart;
+        for (var fwd = 0; fwd < 1000; fwd++) {
+            var ent = readEntry(cur);
+            if (!ent) break;
+            if (attachConscryptJniMethod(mod, ent.name, ent.sig, ent.fnPtr)) {
+                hookedHere.push(ent.name);
+            }
+            cur = cur.add(entrySize);
+        }
+
+        if (hookedHere.length > 0) {
+            _hooksInstalled = true;
+            _dlopenDone = true;
+            send({
+                type: 'status',
+                msg: 'Hooked Conscrypt JNI methods via .data.rel.ro in ' + modPath + ': [' + hookedHere.join(', ') + ']'
             });
-            _hookedAddrs[addrKey] = 'JNI_OnLoad:' + p;
-            send({ type: 'status', msg: 'Hooked JNI_OnLoad in ' + p + ' — awaiting NativeCrypto registration' });
-        } catch (e) {}
+        }
+        return hookedHere.length;
+    } catch (e) {
+        send({ type: 'hook_error', error: 'Conscrypt .data.rel.ro scan failed for ' + modPath + ': ' + e.toString() });
+        return 0;
     }
 }
 
-// ── Scan ALL loaded modules and hook every BoringSSL export ──
+// ── Single-pass scan of ALL loaded modules for BoringSSL + Conscrypt JNI ──
 function scanAndHookSslModules(trigger) {
     var newlyHooked = {};
     var count = 0;
+    var sawWrite = false;
+    var sawRead = false;
 
     function addNew(mod, sym) {
         var p = mod.path || mod.name;
@@ -964,39 +1060,48 @@ function scanAndHookSslModules(trigger) {
         count++;
     }
 
-    var alpnSslMatches = findAllNativeExports('SSL_set_alpn_protos');
-    for (var i = 0; i < alpnSslMatches.length; i++) {
-        if (attachAlpnHook(alpnSslMatches[i].module, alpnSslMatches[i].addr, false)) {
-            addNew(alpnSslMatches[i].module, 'SSL_set_alpn_protos');
+    var mods = Process.enumerateModules();
+    for (var i = 0; i < mods.length; i++) {
+        var mod = mods[i];
+        var modPath = mod.path || mod.name || '';
+
+        // GMS / bundled Conscrypt JNI: scan .data.rel.ro JNINativeMethod[] table
+        if (/conscrypt.*jni/i.test(modPath)) {
+            count += hookConscryptFromNativeTable(mod);
+            continue;
         }
+
+        if (_SKIP_SSL_MOD_RE.test(modPath)) {
+            continue;
+        }
+
+        try {
+            var alpnSsl = mod.findExportByName('SSL_set_alpn_protos');
+            if (alpnSsl && attachAlpnHook(mod, alpnSsl, false)) {
+                addNew(mod, 'SSL_set_alpn_protos');
+            }
+            var alpnCtx = mod.findExportByName('SSL_CTX_set_alpn_protos');
+            if (alpnCtx && attachAlpnHook(mod, alpnCtx, true)) {
+                addNew(mod, 'SSL_CTX_set_alpn_protos');
+            }
+            var sslWrite = mod.findExportByName('SSL_write');
+            if (sslWrite) {
+                sawWrite = true;
+                if (attachSslWriteHook(mod, sslWrite)) {
+                    addNew(mod, 'SSL_write');
+                }
+            }
+            var sslRead = mod.findExportByName('SSL_read');
+            if (sslRead) {
+                sawRead = true;
+                if (attachSslReadHook(mod, sslRead)) {
+                    addNew(mod, 'SSL_read');
+                }
+            }
+        } catch (e) {}
     }
 
-    var alpnCtxMatches = findAllNativeExports('SSL_CTX_set_alpn_protos');
-    for (var j = 0; j < alpnCtxMatches.length; j++) {
-        if (attachAlpnHook(alpnCtxMatches[j].module, alpnCtxMatches[j].addr, true)) {
-            addNew(alpnCtxMatches[j].module, 'SSL_CTX_set_alpn_protos');
-        }
-    }
-
-    var writeMatches = findAllNativeExports('SSL_write');
-    for (var k = 0; k < writeMatches.length; k++) {
-        if (attachSslWriteHook(writeMatches[k].module, writeMatches[k].addr)) {
-            addNew(writeMatches[k].module, 'SSL_write');
-        }
-    }
-
-    var readMatches = findAllNativeExports('SSL_read');
-    for (var m = 0; m < readMatches.length; m++) {
-        if (attachSslReadHook(readMatches[m].module, readMatches[m].addr)) {
-            addNew(readMatches[m].module, 'SSL_read');
-        }
-    }
-
-    // Also attach to JNI_OnLoad on any GMS/bundled Conscrypt JNI library
-    // (whose BoringSSL is statically linked without exported SSL_write/SSL_read).
-    hookConscryptJniOnLoad();
-
-    if (writeMatches.length > 0 && readMatches.length > 0) {
+    if (sawWrite && sawRead) {
         _hooksInstalled = true;
     }
 
@@ -1015,46 +1120,30 @@ function scanAndHookSslModules(trigger) {
 }
 
 // ── Watch linker64's __loader_android_dlopen_ext for GMS Conscrypt JNI ──
-// Never hook libdl.so's dlopen/android_dlopen_ext stubs: they pass
-// __builtin_return_address(0) (x30) to the linker for namespace enforcement,
-// and Frida's trampoline turns x30 into an anonymous page (breaking Android 15
-// vendor/APEX namespace resolution, e.g. MediaTek graphics libs on RenderThread).
-// __loader_android_dlopen_ext in linker64 receives caller_addr already in x3,
-// is only triggered for *conscrypt*jni*, and detaches once hooked (or at 30s).
-function detachDlopenWatcher(reason) {
-    if (!_dlopenListener) return;
-    var l = _dlopenListener;
-    _dlopenListener = null;
-    _dlopenDone = true;
-    setTimeout(function () {
-        try {
-            l.detach();
-            send({ type: 'status', msg: 'Detached linker64 dlopen watcher (' + reason + ')' });
-        } catch (e) {}
-    }, 0);
-}
-
+// Never hook libdl.so's dlopen/android_dlopen_ext stubs (which read x30 via
+// __builtin_return_address(0) for linker namespaces) and never call .detach()
+// on linker64 while multi-threaded. Instead patch strictly /linker(64)?$ once
+// at boot (only if conscrypt_jni isn't already loaded) and soft-disable via
+// _dlopenDone = true once conscrypt_jni loads or after 30s.
 function installDlopenHooks() {
-    if (_dlopenHooked) return;
+    if (_dlopenHooked || _dlopenDone) return;
     var matches = findAllNativeExports('__loader_android_dlopen_ext');
     var target = null;
     for (var i = 0; i < matches.length; i++) {
         var mp = (matches[i].module.path || matches[i].module.name || '').toLowerCase();
-        if (mp.indexOf('libdl') !== -1) continue; // never hook libdl.so stubs
-        if (mp.indexOf('linker') !== -1) {
+        if (/\/linker(64)?$/.test(mp) || mp === 'linker64' || mp === 'linker') {
             target = matches[i];
             break;
         }
-        if (!target) target = matches[i];
     }
     if (!target) {
-        send({ type: 'status', msg: 'INFO: __loader_android_dlopen_ext not found in linker — relying on timed scans' });
+        send({ type: 'status', msg: 'INFO: linker64!__loader_android_dlopen_ext not found — relying on timed scans' });
         return;
     }
     var addrKey = target.addr.toString();
     if (_hookedAddrs[addrKey]) return;
     try {
-        _dlopenListener = Interceptor.attach(target.addr, {
+        Interceptor.attach(target.addr, {
             onEnter: function (args) {
                 this._isConscryptJni = false;
                 if (_dlopenDone || !args[0] || args[0].isNull()) return;
@@ -1062,15 +1151,22 @@ function installDlopenHooks() {
                     var p = args[0].readCString();
                     if (p && /conscrypt.*jni/i.test(p)) {
                         this._isConscryptJni = true;
+                        this._libPath = p;
                     }
                 } catch (e) {}
             },
             onLeave: function (retval) {
                 if (this._isConscryptJni && retval && !retval.isNull()) {
+                    _dlopenDone = true;
                     try {
-                        hookConscryptJniOnLoad();
+                        var mods = Process.enumerateModules();
+                        for (var m = 0; m < mods.length; m++) {
+                            var mp2 = mods[m].path || mods[m].name || '';
+                            if (/conscrypt.*jni/i.test(mp2)) {
+                                hookConscryptFromNativeTable(mods[m]);
+                            }
+                        }
                     } catch (e) {}
-                    detachDlopenWatcher('conscrypt_jni_loaded');
                 }
             }
         });
@@ -1078,7 +1174,7 @@ function installDlopenHooks() {
         _dlopenHooked = true;
         send({
             type: 'status',
-            msg: 'linker64 watcher active on ' + (target.module.path || target.module.name) + '!__loader_android_dlopen_ext (conscrypt_jni only)'
+            msg: 'linker64 watcher active on ' + (target.module.path || target.module.name) + '!__loader_android_dlopen_ext (soft-disable, conscrypt_jni only)'
         });
     } catch (e) {
         send({ type: 'hook_error', error: 'Attach __loader_android_dlopen_ext failed: ' + e.toString() });
@@ -1087,17 +1183,19 @@ function installDlopenHooks() {
 
 // ── Install native SSL hooks ──
 function installNativeHooks() {
-    installDlopenHooks();
+    // Scan already-loaded modules first; if conscrypt_jni is already loaded
+    // (e.g. FRIDA_RUNNING attach), _dlopenDone is set and linker64 is never touched.
     var hooked = scanAndHookSslModules('boot');
+    installDlopenHooks();
 
     if (!_hooksInstalled) {
-        send({ type: 'status', msg: 'WARN: No SSL_write/SSL_read found at boot — waiting for dlopen / rescan' });
+        send({ type: 'status', msg: 'WARN: No SSL_write/SSL_read found at boot — waiting for conscrypt_jni / rescan' });
     } else {
         send({ type: 'status', msg: 'Native SSL hooks installed (' + hooked + ' export(s)) — capturing HTTP traffic (GC-safe!)' });
     }
 
     // Fallback rescans after resume() in case a library loaded via an internal
-    // linker path or before the dlopen watcher attached.
+    // linker path.
     var delays = [2000, 5000, 15000, 30000];
     for (var i = 0; i < delays.length; i++) {
         (function (ms) {
@@ -1111,8 +1209,8 @@ function installNativeHooks() {
                              ' | unhooked=' + JSON.stringify(inv.unhooked)
                     });
                 }
-                if (ms === 30000 && _dlopenListener) {
-                    detachDlopenWatcher('30s_timeout');
+                if (ms === 30000 && !_dlopenDone) {
+                    _dlopenDone = true;
                 }
             }, ms);
         })(delays[i]);
@@ -1386,7 +1484,7 @@ setInterval(function () {
 }, 120000);
 
 // ── Boot ──
-send({ type: 'status', msg: 'Agent v3.7 loaded — Safe Multi-module Native SSL + Scoped GMS Conscrypt JNI + linker64 watcher (GC-safe, no Java bridge)' });
+send({ type: 'status', msg: 'Agent v3.8 loaded — Zero-detach Multi-SSL + .data.rel.ro GMS Conscrypt JNI + linker64 watcher (GC-safe, no Java bridge)' });
 installNativeHooks();
 
 // ── RPC exports ──
@@ -1419,7 +1517,7 @@ rpc.exports = {
     hookStatus: function () {
         return JSON.stringify({
             hooked: _hooksInstalled,
-            approach: 'native_ssl_v3.7_scoped_conscrypt',
+            approach: 'native_ssl_v3.8_rodata_conscrypt',
             alpnForced: _alpnForced,
             alpnCtxForced: _alpnCtxForced,
             hookedModules: _hookedModules,
@@ -1434,7 +1532,7 @@ rpc.exports = {
     getStats: function () {
         return JSON.stringify({
             hooksInstalled: _hooksInstalled,
-            approach: 'native_ssl_v3.7_scoped_conscrypt',
+            approach: 'native_ssl_v3.8_rodata_conscrypt',
             alpnForced: _alpnForced,
             alpnCtxForced: _alpnCtxForced,
             hookedModules: _hookedModules,

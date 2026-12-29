@@ -9,6 +9,8 @@ import ast
 import contextlib
 import json
 import shlex
+import shutil
+import subprocess
 import types
 import unittest
 from datetime import datetime
@@ -250,20 +252,39 @@ class ScriptTests(unittest.TestCase):
                         body.index("installing PlayIntegrityFork"))
 
     def test_agent_hooks_all_ssl_modules_and_watches_dlopen(self):
-        agent = (SRC.parents[2] / "frida-agent/agent.js").read_text(encoding="utf-8")
-        self.assertIn("function findAllNativeExports", agent)
-        self.assertIn("function scanAndHookSslModules", agent)
-        self.assertIn("__loader_android_dlopen_ext", agent)
-        self.assertNotIn("var dlSyms = ['android_dlopen_ext', 'dlopen']", agent)
-        self.assertIn("SSL_MODULES (5s):", agent)
-        self.assertIn("function hookConscryptJniOnLoad", agent)
-        self.assertIn("function attachScopedRegisterNatives", agent)
-        self.assertIn("Process.getCurrentThreadId() !== targetTid", agent)
-        self.assertIn("this._rnListener.detach()", agent)
-        self.assertIn("ExceptionCheck", agent)
-        self.assertIn("/cronet|tethering/i", agent)
-        self.assertIn("ENGINE_SSL_write_direct", agent)
-        self.assertIn("setApplicationProtocols", agent)
+        agent_path = SRC.parents[2] / "frida-agent/agent.js"
+        agent = agent_path.read_text(encoding="utf-8")
+        agent_code = "\n".join(
+            line for line in agent.splitlines()
+            if not line.lstrip().startswith("//")
+        )
+        # Multi-module SSL + .data.rel.ro Conscrypt JNI table scan
+        self.assertIn("function scanAndHookSslModules", agent_code)
+        self.assertIn("function hookConscryptFromNativeTable", agent_code)
+        self.assertIn("SSL_MODULES (5s):", agent_code)
+        self.assertIn("ENGINE_SSL_write_direct", agent_code)
+        self.assertIn("setApplicationProtocols", agent_code)
+        # MediaTek / Android 15 safety invariants:
+        # 1. Never hook libdl.so's dlopen / android_dlopen_ext
+        self.assertIn("__loader_android_dlopen_ext", agent_code)
+        self.assertNotIn("findAllNativeExports('dlopen')", agent_code)
+        self.assertNotIn("findNativeExport('dlopen')", agent_code)
+        self.assertNotIn("findAllNativeExports('android_dlopen_ext')", agent_code)
+        # 2. Never patch libart.so!RegisterNatives and never call .detach()
+        self.assertNotIn("registerNativesPtr", agent_code)
+        self.assertNotIn(".detach()", agent_code)
+        # 3. Skip Chromium / Cronet / WebView in ALPN, SSL_write, and SSL_read
+        self.assertIn("_SKIP_SSL_MOD_RE", agent_code)
+        self.assertIn("cronet|tethering|webview|monochrome|trichrome|chromium", agent_code)
+        # 4. Static ALPN buffer + JNI exception guards
+        self.assertIn("_H11_ALPN_BUF", agent_code)
+        self.assertIn("ExceptionCheck", agent_code)
+        self.assertIn("ExceptionClear", agent_code)
+        # 5. Syntax-check agent.js with node when available
+        if shutil.which("node"):
+            r = subprocess.run(["node", "--check", str(agent_path)],
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_check_prop_mismatch_parses_json_pif_config(self):
         tree = ast.parse(SRC.read_text(encoding="utf-8"))
