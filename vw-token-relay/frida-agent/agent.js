@@ -877,6 +877,13 @@ function hookRegisterNativesFromEnv(env) {
 }
 
 function hookConscryptJniOnLoad() {
+    // MediaTek-safe build: the JNI RegisterNatives watcher this installs is a
+    // GLOBAL hook — every lib's native registration at startup (graphics libs
+    // on RenderThread included) passes through it, which aborts the VW app
+    // (SIGABRT in RenderThread ~2s after resume) on the Moto G15 / Android 15.
+    // Disabled here; the Pixel GMS-Conscrypt capture stays in PR #3 for Zack.
+    send({ type: 'status', msg: 'Conscrypt JNI/RegisterNatives hooking disabled (MediaTek-safe build)' });
+    return;
     var mods = Process.enumerateModules();
     for (var i = 0; i < mods.length; i++) {
         var mod = mods[i];
@@ -978,6 +985,12 @@ function scanAndHookSslModules(trigger) {
 // may not be mapped yet. Hooking dlopen catches them the moment they load.
 function installDlopenHooks() {
     if (_dlopenHooked) return;
+    // MediaTek-safe build: dlopen watching disabled while we isolate the
+    // RenderThread SIGABRT. The boot scan + timed rescans (2/5/15/30s)
+    // already catch the SSL libs on this device.
+    _dlopenHooked = true;
+    send({ type: 'status', msg: 'dlopen watcher disabled (MediaTek-safe build)' });
+    return;
     var dlSyms = ['android_dlopen_ext', 'dlopen'];
     var attached = 0;
     for (var s = 0; s < dlSyms.length; s++) {
