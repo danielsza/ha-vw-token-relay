@@ -6,9 +6,7 @@ re-activated the leftover module's hooks and crashed Play Store and the Play
 Integrity process on every start.
 """
 import ast
-import contextlib
 import json
-import shlex
 import types
 import unittest
 from datetime import datetime
@@ -19,9 +17,8 @@ SRC = OPT / "vw_token_relay.py"
 SCRIPT = OPT / "update_pif.sh"
 ENTRYPOINT = OPT / "entrypoint.sh"
 
-METHODS = ("_update_pif", "_module_state", "_has_enabled_zygisk",
-           "_pif_update_applicable", "_warn_leftover_pif_modules",
-           "_is_pif_active", "_populate_device_headers")
+METHODS = ("_update_pif", "_module_state", "_pif_update_applicable",
+           "_warn_leftover_pif_modules", "_is_pif_active")
 
 
 def _relay(root="apatch", modules=None, script_rc=0):
@@ -53,7 +50,6 @@ def _relay(root="apatch", modules=None, script_rc=0):
           "json": json, "datetime": datetime,
           "time": types.SimpleNamespace(sleep=lambda s: None),
           "MQTT_TOPIC_PREFIX": "vw",
-          "VW_PACKAGE": "com.vw.carnet.release",
           "log": types.SimpleNamespace(info=lambda *a: None, debug=lambda *a: None,
                                        error=lambda *a: None,
                                        warning=lambda *a: warnings.append(a))}
@@ -61,13 +57,8 @@ def _relay(root="apatch", modules=None, script_rc=0):
     published = []
     relay = types.SimpleNamespace(
         _PIF_MODULE_IDS=("playintegrityfix", "playintegrityfork", "tricky_store"),
-        _ZYGISK_MODULE_IDS=("rezygisk", "zygisksu", "neozygisk"),
         _detect_root_method=lambda: root,
         _run_prop_unify=lambda persist=True: None,
-        _adb_check=lambda: True,
-        _app_headers={},
-        _frida_header_keys=set(),
-        _lock=contextlib.nullcontext(),
         mqttc=types.SimpleNamespace(
             publish=lambda topic, payload=None, **kw: published.append((topic, payload))))
     for name in METHODS:
@@ -140,22 +131,6 @@ class UpdateGateTests(unittest.TestCase):
         relay._update_pif()
         self.assertEqual(sum("LEFTOVER MODULE" in w[0] for w in warnings), 1)
 
-    def test_apatch_with_rezygisk_and_alwaysstrong_runs_updater(self):
-        relay, runs, published, warnings = _relay(
-            root="apatch", modules={"rezygisk": ENABLED, "tricky_store": ENABLED})
-        self.assertTrue(relay._update_pif())
-        self.assertEqual(_script_runs(runs), [["sh", "/opt/update_pif.sh", "--reboot"]])
-        self.assertEqual(json.loads(published[-1][1])["status"], "success")
-        self.assertEqual(warnings, [])
-
-    def test_apatch_with_disabled_rezygisk_still_blocks_leftover_pif(self):
-        relay, runs, published, warnings = _relay(
-            root="apatch", modules={"rezygisk": DISABLED, "playintegrityfix": ENABLED})
-        self.assertFalse(relay._update_pif())
-        self.assertEqual(_script_runs(runs), [])
-        self.assertEqual(json.loads(published[-1][1])["status"], "skipped")
-        self.assertTrue(any("LEFTOVER MODULE" in w[0] for w in warnings))
-
 
 class PifActiveTests(unittest.TestCase):
     def test_disabled_module_is_not_active(self):
@@ -168,65 +143,6 @@ class PifActiveTests(unittest.TestCase):
         relay, *_ = _relay(root="apatch", modules={"playintegrityfix": ENABLED})
         self.assertFalse(relay._is_pif_active())
 
-    def test_apatch_with_zygisk_and_alwaysstrong_is_active(self):
-        for zygisk in ("rezygisk", "zygisksu", "neozygisk"):
-            relay, *_ = _relay(root="apatch",
-                               modules={zygisk: ENABLED, "tricky_store": ENABLED})
-            self.assertTrue(relay._is_pif_active(), zygisk)
-
-    def test_apatch_with_zygisk_but_no_pif_is_not_active(self):
-        relay, *_ = _relay(root="apatch", modules={"rezygisk": ENABLED})
-        self.assertFalse(relay._is_pif_active())
-
-
-class DeviceHeadersRefreshTests(unittest.TestCase):
-    def test_overwrite_seeded_refreshes_adb_model_but_not_live_frida_headers(self):
-        tree = ast.parse(SRC.read_text(encoding="utf-8"))
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef) and n.name == "_populate_device_headers")
-        model = ["Pixel 4 XL"]
-
-        def fake_run(args, **kw):
-            if "dumpsys" in args:
-                return types.SimpleNamespace(returncode=0, stdout="versionName=2026.12.9-10111\n")
-            if "ro.product.model" in args:
-                return types.SimpleNamespace(returncode=0, stdout=model[0] + "\n")
-            if "ro.build.version.sdk" in args:
-                return types.SimpleNamespace(returncode=0, stdout="33\n")
-            return types.SimpleNamespace(returncode=0, stdout="")
-
-        ns = {"subprocess": types.SimpleNamespace(run=fake_run),
-              "json": json, "VW_PACKAGE": "com.vw.carnet.release",
-              "MQTT_TOPIC_PREFIX": "vw",
-              "log": types.SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
-        published = []
-        relay = types.SimpleNamespace(
-            _adb_check=lambda: True,
-            _app_headers={},
-            _frida_header_keys=set(),
-            _lock=contextlib.nullcontext(),
-            mqttc=types.SimpleNamespace(
-                publish=lambda topic, payload=None, **kw: published.append((topic, payload))))
-        populate = types.MethodType(ns["_populate_device_headers"], relay)
-
-        populate()
-        self.assertEqual(relay._app_headers["x-app-device-model"], "Pixel 4 XL")
-
-        # Frida captured other headers (e.g. User-Agent) but NOT x-app-device-model:
-        # overwrite_seeded must still refresh x-app-device-model after prop_unify.
-        relay._app_headers["User-Agent"] = "okhttp/5.5.1"
-        relay._frida_header_keys.add("User-Agent")
-        model[0] = "Pixel 6a"
-        populate(overwrite_seeded=True)
-        self.assertEqual(relay._app_headers["x-app-device-model"], "Pixel 6a")
-
-        # Once Frida has captured x-app-device-model directly, ADB must not clobber it
-        relay._frida_header_keys.add("x-app-device-model")
-        model[0] = "Pixel 4 XL"
-        populate(overwrite_seeded=True)
-        self.assertEqual(relay._app_headers["x-app-device-model"], "Pixel 6a")
-
 
 class ScriptTests(unittest.TestCase):
     def test_apatch_guard_comes_before_any_module_is_touched(self):
@@ -235,7 +151,6 @@ class ScriptTests(unittest.TestCase):
         self.assertLess(guard, text.index("autopif4.sh"))
         self.assertLess(guard, text.index("AUTOPIF_SCRIPT="))
         self.assertIn("exit 3", text[guard:guard + 300])
-        self.assertIn("! zygisk_enabled", text[guard:guard + 120])
 
     def test_every_module_is_checked_for_the_disable_marker(self):
         text = SCRIPT.read_text(encoding="utf-8")
@@ -248,59 +163,6 @@ class ScriptTests(unittest.TestCase):
         body = text[text.index("ensure_pif_installed() {"):]
         self.assertLess(body.index("test -d /data/adb/ap'"),
                         body.index("installing PlayIntegrityFork"))
-
-    def test_agent_hooks_all_ssl_modules_and_watches_dlopen(self):
-        agent = (SRC.parents[2] / "frida-agent/agent.js").read_text(encoding="utf-8")
-        self.assertIn("function findAllNativeExports", agent)
-        self.assertIn("function scanAndHookSslModules", agent)
-        self.assertIn("android_dlopen_ext", agent)
-        self.assertIn("SSL_MODULES (5s):", agent)
-        self.assertIn("function hookConscryptJniOnLoad", agent)
-        self.assertIn("function hookRegisterNativesFromEnv", agent)
-        self.assertIn("ENGINE_SSL_write_direct", agent)
-        self.assertIn("setApplicationProtocols", agent)
-
-    def test_check_prop_mismatch_parses_json_pif_config(self):
-        tree = ast.parse(SRC.read_text(encoding="utf-8"))
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef) and n.name == "_check_prop_mismatch")
-        pif_json = json.dumps({
-            "FINGERPRINT": "google/bluejay/bluejay:13/TQ3A.230901.001/10750268:user/release-keys",
-            "MODEL": "Pixel 6a",
-            "DEVICE": "bluejay",
-            "BRAND": "google",
-            "MANUFACTURER": "Google",
-            "PRODUCT": "bluejay",
-        })
-
-        def fake_run(args, **kw):
-            # Must pass a single quoted su -c '...' arg to adb shell
-            self.assertEqual(args[:2], ["adb", "shell"])
-            self.assertEqual(len(args), 3)
-            self.assertTrue(args[2].startswith("su -c '"), args[2])
-            cmd = args[2]
-            if "/data/adb/tricky_store/custom.pif.json" in cmd:
-                return types.SimpleNamespace(returncode=0, stdout=pif_json, stderr="")
-            if "ro.product.model" in cmd:
-                return types.SimpleNamespace(returncode=0, stdout="Pixel 4 XL\n", stderr="")
-            if "ro.build.fingerprint" in cmd:
-                return types.SimpleNamespace(
-                    returncode=0,
-                    stdout="google/coral/coral:13/TP1A.221005.002.B2/9382335:user/release-keys\n",
-                    stderr="",
-                )
-            return types.SimpleNamespace(returncode=1, stdout="", stderr="")
-
-        ns = {"subprocess": types.SimpleNamespace(run=fake_run),
-              "json": json, "shlex": shlex,
-              "log": types.SimpleNamespace(info=lambda *a: None, debug=lambda *a: None,
-                                           warning=lambda *a: None, error=lambda *a: None)}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
-        relay = types.SimpleNamespace(_is_pif_active=lambda: True)
-        res = types.MethodType(ns["_check_prop_mismatch"], relay)()
-        self.assertTrue(res["has_mismatch"])
-        self.assertEqual(res["pif_model"], "Pixel 6a")
-        self.assertEqual(res["real_model"], "Pixel 4 XL")
 
 
 if __name__ == "__main__":

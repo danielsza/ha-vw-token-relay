@@ -162,14 +162,10 @@ report_fastboot_device() {
 # and waits for ADB to come back — all synchronously so that
 # frida-server is never started on a phone that still needs a reboot.
 ensure_pif_installed() {
-    # APatch phones do not use Magisk for module installs.  On a pure APatch
-    # setup (no Zygisk provider), no PIF module is needed and a leftover one
-    # has crashed Play Store and Play Integrity on every start.
+    # APatch hides root in the kernel: the phone passes Play Integrity with
+    # its own identity and must NOT get a PIF module. (A leftover one has
+    # crashed Play Store and the Play Integrity process on every start.)
     if adb shell "su -c 'test -d /data/adb/ap'" 2>/dev/null; then
-        if adb shell "su -c '(test -d /data/adb/modules/rezygisk && test ! -f /data/adb/modules/rezygisk/disable && test ! -f /data/adb/modules/rezygisk/remove) || (test -d /data/adb/modules/zygisksu && test ! -f /data/adb/modules/zygisksu/disable && test ! -f /data/adb/modules/zygisksu/remove) || (test -d /data/adb/modules/neozygisk && test ! -f /data/adb/modules/neozygisk/disable && test ! -f /data/adb/modules/neozygisk/remove)'" 2>/dev/null; then
-            echo "PIF: APatch + Zygisk phone — managing PIF/AlwaysStrong modules on-device, skipping Magisk install"
-            return 0
-        fi
         echo "PIF: APatch phone — no PIF module needed, skipping install"
         if adb shell "su -c 'test -d /data/adb/modules/playintegrityfix && test ! -f /data/adb/modules/playintegrityfix/disable'" 2>/dev/null || \
            adb shell "su -c 'test -d /data/adb/modules/playintegrityfork && test ! -f /data/adb/modules/playintegrityfork/disable'" 2>/dev/null; then
