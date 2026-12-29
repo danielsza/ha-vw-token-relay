@@ -33,14 +33,20 @@ module_enabled() {
     adb shell "su -c 'test -d $1 && test ! -f $1/disable && test ! -f $1/remove'" 2>/dev/null
 }
 
-# ── APatch: nothing to update ──
-# APatch hides root in the kernel, so the phone passes Play Integrity with its
-# own identity and no PIF module is used. Never run a module's fingerprint
-# script here: a PIF module left over from an earlier Magisk install is still
-# loaded by APatch, and re-creating its /data/adb/pif.prop made its hooks
-# crash Play Store and the Play Integrity process on every start.
-if [ -z "$FORCE_FLAG" ] && adb shell "su -c 'test -d /data/adb/ap'" 2>/dev/null; then
-    echo "PIF: APatch phone — uses its own identity, no fingerprint to update (--force to override)"
+zygisk_enabled() {
+    module_enabled /data/adb/modules/rezygisk || \
+    module_enabled /data/adb/modules/zygisksu || \
+    module_enabled /data/adb/modules/neozygisk
+}
+
+# ── Pure APatch (no Zygisk): nothing to update ──
+# Pure APatch hides root in the kernel, so the phone passes Play Integrity with
+# its own identity and no PIF module is used. Never run a leftover module's
+# fingerprint script there (re-creating /data/adb/pif.prop crashed Play Store
+# and Play Integrity on every start).  When a Zygisk provider (e.g. ReZygisk)
+# IS enabled under APatch, PIF/AlwaysStrong is intentional — allow the update.
+if [ -z "$FORCE_FLAG" ] && adb shell "su -c 'test -d /data/adb/ap'" 2>/dev/null && ! zygisk_enabled; then
+    echo "PIF: APatch phone (no Zygisk) — uses its own identity, no fingerprint to update (--force to override)"
     exit 3
 fi
 
@@ -55,6 +61,7 @@ if module_enabled /data/adb/modules/tricky_store && \
 
     # Runs on the phone as root; sent base64-encoded to avoid quoting problems
     PHONE_SCRIPT=$(cat <<'EOS'
+export PATH="/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH"
 M=/data/adb/modules/tricky_store
 T=/data/adb/tricky_store
 fp() { grep -m1 '^FINGERPRINT=' "$1" 2>/dev/null | cut -d= -f2-; }
