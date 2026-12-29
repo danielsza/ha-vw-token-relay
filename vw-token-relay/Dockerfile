@@ -23,13 +23,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy Frida agent (v3.8: zero-detach multi-SSL + .data.rel.ro GMS Conscrypt JNI)
+# Copy Frida agent (v3.6: multi-module native SSL + GMS Conscrypt JNI hooks)
 # Java bridge removed due to SIGSEGV in art::FindFieldJNI on Android 16.
 # No frida-compile needed: agent has no npm imports.
 COPY frida-agent/agent.js /opt/compiled_agent.js
 
 # Force layer invalidation — change this string to bust Docker cache
-RUN echo "force-rebuild-20261228-v1.62.5-rodata-conscrypt-polish" > /tmp/.build_marker
+RUN echo "force-rebuild-20261228-v1.62.3-no-jni-no-dlopen" > /tmp/.build_marker
 
 # Pass add-on version into the image so the relay can log it.
 ARG BUILD_VERSION
