@@ -58,6 +58,43 @@ logging.basicConfig(
 )
 log = logging.getLogger("vw-relay")
 
+
+class RedactingFormatter(logging.Formatter):
+    """Keeps the configured passwords out of the log, tracebacks included.
+
+    Screen dumps and failed adb commands can both contain them.
+    """
+
+    def __init__(self, *args, secrets=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        variants = set()
+        for secret in secrets:
+            if not secret or len(secret) < 6:
+                continue  # too short to replace without mangling other text
+            for form in (secret, adb_escape(secret)):
+                variants.update((form, repr(form)[1:-1]))
+        self._secrets = sorted(variants, key=len, reverse=True)
+
+    def format(self, record):
+        line = super().format(record)
+        for secret in self._secrets:
+            line = line.replace(secret, "[redacted]")
+        return line
+
+
+def adb_escape(text):
+    """Escape text for `adb shell input text`."""
+    return text.replace(" ", "%s").replace("@", "\\@").replace("&", "\\&")
+
+
+def redact_log(*secrets):
+    """Mask these values in everything logged from now on."""
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(RedactingFormatter(
+            "%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S",
+            secrets=secrets))
+
+
 # ── Config (env vars override for HA add-on mode) ─────────────────
 VW_PACKAGE = os.environ.get("VW_PACKAGE", "com.vw.carnet.releaseca")
 MQTT_TOPIC_PREFIX = "vw"
@@ -8641,9 +8678,8 @@ img{{max-width:100%;height:auto}}</style></head>
 
         def _input_text(text, desc=""):
             log.info("AUTO_LOGIN: input_text [%s]", desc)
-            escaped = text.replace(" ", "%s").replace("@", "\\@").replace("&", "\\&")
             subprocess.run(["adb", "shell", "su", "-c",
-                            f"input text {escaped}"],
+                            f"input text {adb_escape(text)}"],
                            capture_output=True, timeout=10)
             time.sleep(1)
 
@@ -8730,6 +8766,9 @@ img{{max-width:100%;height:auto}}</style></head>
                     cls = a.get("class", "")
                     clickable = a.get("clickable", "false")
                     bounds = a.get("bounds", "")
+                    if txt and "EditText" in cls:
+                        # Whatever was typed: password, S-PIN or email
+                        txt = f"<{len(txt)} chars>"
                     if txt or desc or clickable == "true":
                         log.info("UI[%s] %s bounds=%s click=%s text='%s' desc='%s' id='%s'",
                                  label, cls.split(".")[-1] if cls else "",
@@ -14007,6 +14046,7 @@ def main():
     p.add_argument("--google-password", default=os.environ.get("GOOGLE_PASSWORD"),
                    help="Google account password (or GOOGLE_PASSWORD env var)")
     args = p.parse_args()
+    redact_log(args.vw_password, args.google_password, args.mqtt_pass)
 
     VWTokenRelay(
         mqtt_host=args.mqtt_host,
